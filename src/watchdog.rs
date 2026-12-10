@@ -1,14 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 
 use crate::schema::{
-    AlarmDetails, AlarmEvent, Hotspot, PerfRecord, RouteConfig, RulesConfig, SCHEMA_ALARM,
-    SCHEMA_PERF,
+    AlarmDetails, AlarmEvent, DefaultsConfig, Hotspot, PerfRecord, RouteConfig, RulesConfig,
+    SCHEMA_ALARM, SCHEMA_DEEP_PROBE, SCHEMA_PERF,
 };
 use crate::summary::parse_iso;
 
@@ -71,6 +75,18 @@ pub fn match_route(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TriggeredAlarm {
+    pub event: AlarmEvent,
+    pub deep_probe: bool,
+    pub deep_probe_duration_ms: Option<u64>,
+    pub target_cgroup_id: Option<String>,
+}
+
+fn is_positive_cgroup_id(id: &str) -> bool {
+    !id.is_empty() && id != "0" && id.chars().all(|c| c.is_ascii_digit())
+}
+
 /// Stateful sustained-window alarm evaluator with cooldown deduplication.
 pub struct WatchdogEngine {
     rules: Vec<crate::schema::RuleConfig>,
@@ -121,6 +137,13 @@ impl WatchdogEngine {
     }
 
     pub fn process_record(&mut self, rec: &PerfRecord) -> Vec<AlarmEvent> {
+        self.process_record_with_context(rec)
+            .into_iter()
+            .map(|t| t.event)
+            .collect()
+    }
+
+    pub fn process_record_with_context(&mut self, rec: &PerfRecord) -> Vec<TriggeredAlarm> {
         if rec.schema != SCHEMA_PERF {
             return Vec::new();
         }
@@ -142,12 +165,15 @@ impl WatchdogEngine {
             let cooldown = rule.cooldown_sec.unwrap_or(self.default_cooldown);
             let consecutive_req = rule.consecutive.max(1);
 
-            let mut candidates: Vec<(String, String, f64, AlarmDetails)> = Vec::new();
+            let mut candidates: Vec<(String, String, f64, AlarmDetails, Option<String>)> =
+                Vec::new();
             if rule.scope == "per_comm" {
                 for h in &rec.hotspots {
                     let raw_scope = self.scope_label(&h.cgroup_id);
                     let val = metric_value(h, &rule.metric, interval_sec);
                     if val >= rule.threshold {
+                        let target_cg =
+                            is_positive_cgroup_id(&h.cgroup_id).then(|| h.cgroup_id.clone());
                         candidates.push((
                             raw_scope,
                             h.comm.clone(),
@@ -161,12 +187,14 @@ impl WatchdogEngine {
                                 max_stall_ms: Some(h.max_stall_ms),
                                 workspaces: None,
                             },
+                            target_cg,
                         ));
                     }
                 }
             } else if rule.scope == "comm_group" {
                 let mut agg = Hotspot::default();
                 let mut matched_scopes: HashSet<String> = HashSet::new();
+                let mut matched_cgroup_ids: HashSet<String> = HashSet::new();
                 for h in &rec.hotspots {
                     if rule
                         .comms
@@ -174,6 +202,7 @@ impl WatchdogEngine {
                         .any(|w| h.comm == *w || h.comm.starts_with(w.as_str()))
                     {
                         matched_scopes.insert(self.scope_label(&h.cgroup_id));
+                        matched_cgroup_ids.insert(h.cgroup_id.clone());
                         agg.unlink += h.unlink;
                         agg.rename += h.rename;
                         agg.create += h.create;
@@ -189,6 +218,14 @@ impl WatchdogEngine {
                 let val = metric_value(&agg, &rule.metric, interval_sec);
                 if val >= rule.threshold {
                     let group_scope = rule.group_scope.as_deref().unwrap_or("group");
+                    let target_cg = if matched_cgroup_ids.len() == 1 {
+                        matched_cgroup_ids
+                            .into_iter()
+                            .next()
+                            .filter(|cg| is_positive_cgroup_id(cg))
+                    } else {
+                        None
+                    };
                     candidates.push((
                         group_scope.to_string(),
                         format!("group:{}", rule.id),
@@ -202,11 +239,12 @@ impl WatchdogEngine {
                             max_stall_ms: Some(agg.max_stall_ms),
                             workspaces: Some(matched_scopes.len()),
                         },
+                        target_cg,
                     ));
                 }
             }
 
-            for (raw_scope, comm, val, details) in candidates {
+            for (raw_scope, comm, val, details, target_cgroup_id) in candidates {
                 let key = (rule.id.clone(), raw_scope.clone(), comm.clone());
                 active_keys.insert(key.clone());
                 let streak = self.streaks.entry(key.clone()).or_insert(0);
@@ -230,23 +268,30 @@ impl WatchdogEngine {
                 let emitted_scope =
                     self.redact_scope(&raw_scope, route.redact_cgroups, explicit_group_scope);
 
-                fired.push(AlarmEvent {
-                    schema: SCHEMA_ALARM.to_string(),
-                    ts: ts_str.clone(),
-                    rule_id: rule.id.clone(),
-                    description: rule.description.clone(),
-                    severity: rule.severity.clone(),
-                    metric: rule.metric.clone(),
-                    value: (val * 100.0).round() / 100.0,
-                    threshold: rule.threshold,
-                    consecutive: streak_val,
-                    scope: emitted_scope,
-                    comm,
-                    route: route.name,
-                    actions: route.actions,
-                    exec_command: route.exec_command,
-                    redacted: route.redact_cgroups,
-                    details,
+                fired.push(TriggeredAlarm {
+                    event: AlarmEvent {
+                        schema: SCHEMA_ALARM.to_string(),
+                        ts: ts_str.clone(),
+                        rule_id: rule.id.clone(),
+                        description: rule.description.clone(),
+                        severity: rule.severity.clone(),
+                        metric: rule.metric.clone(),
+                        value: (val * 100.0).round() / 100.0,
+                        threshold: rule.threshold,
+                        consecutive: streak_val,
+                        scope: emitted_scope,
+                        comm,
+                        route: route.name,
+                        actions: route.actions,
+                        exec_command: route.exec_command,
+                        redacted: route.redact_cgroups,
+                        details,
+                        deep_probe: None,
+                        deep_probe_error: None,
+                    },
+                    deep_probe: rule.deep_probe,
+                    deep_probe_duration_ms: rule.deep_probe_duration_ms,
+                    target_cgroup_id,
                 });
             }
         }
@@ -323,4 +368,263 @@ where
         }
     }
     taken
+}
+
+fn is_allowed_redacted_cgroup(s: &str) -> bool {
+    s == "host" || s == "all-jails" || s.starts_with("ws-")
+}
+
+fn scrub_cgroup_field(val: &mut serde_json::Value) {
+    if !val.is_null() && val.as_str().is_none_or(|s| !is_allowed_redacted_cgroup(s)) {
+        *val = serde_json::Value::String("[redacted]".to_string());
+    }
+}
+
+pub fn scrub_deep_probe_redaction(report: &mut serde_json::Value) {
+    let Some(obj) = report.as_object_mut() else {
+        return;
+    };
+    obj.insert("redacted".to_string(), serde_json::Value::Bool(true));
+
+    if let Some(target) = obj.get_mut("target").and_then(|v| v.as_object_mut()) {
+        if let Some(v) = target.get_mut("cgroup_path") {
+            scrub_cgroup_field(v);
+        }
+        if let Some(v) = target.get_mut("cgroup_id") {
+            scrub_cgroup_field(v);
+        }
+    }
+
+    for list_key in ["top_leaves", "top_stacks"] {
+        if let Some(items) = obj.get_mut(list_key).and_then(|v| v.as_array_mut()) {
+            for item in items {
+                if let Some(item_obj) = item.as_object_mut()
+                    && let Some(v) = item_obj.get_mut("cgroup_id")
+                {
+                    scrub_cgroup_field(v);
+                }
+            }
+        }
+    }
+}
+
+struct InFlightGuard(Arc<AtomicBool>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone)]
+pub struct DeepProbeRunner {
+    yeet_bin: PathBuf,
+    script_path: PathBuf,
+    defaults: DefaultsConfig,
+    in_flight: Arc<AtomicBool>,
+}
+
+impl DeepProbeRunner {
+    pub fn new(yeet_bin: PathBuf, script_path: PathBuf, defaults: DefaultsConfig) -> Self {
+        Self {
+            yeet_bin,
+            script_path,
+            defaults,
+            in_flight: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn try_acquire(&self) -> Option<InFlightGuard> {
+        self.in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| InFlightGuard(Arc::clone(&self.in_flight)))
+    }
+
+    pub fn run_probe(
+        &self,
+        duration_override: Option<u64>,
+        target_cgroup_id: Option<&str>,
+        redact: bool,
+    ) -> Result<serde_json::Value, String> {
+        let duration_ms = duration_override
+            .unwrap_or(self.defaults.deep_probe_duration_ms)
+            .max(100);
+        let freq = self.defaults.deep_probe_freq.max(1);
+        let top = self.defaults.deep_probe_top.max(1);
+        let timeout_ms = self
+            .defaults
+            .deep_probe_timeout_ms
+            .max(duration_ms.saturating_add(2000));
+
+        let mut cmd = Command::new(&self.yeet_bin);
+        cmd.args(["run", "-T"]).arg(&self.script_path).args([
+            "--",
+            "--duration-ms",
+            &duration_ms.to_string(),
+            "--freq",
+            &freq.to_string(),
+            "--top",
+            &top.to_string(),
+        ]);
+        if let Some(cg_id) = target_cgroup_id {
+            cmd.args(["--cgroup-id", cg_id]);
+        }
+        if redact {
+            cmd.arg("--redact-cgroups");
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("timeout after {timeout_ms}ms"));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("wait failed: {e}"));
+                }
+            }
+        };
+
+        let mut stdout_buf = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = out.read_to_string(&mut stdout_buf);
+        }
+        let mut stderr_buf = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_string(&mut stderr_buf);
+        }
+
+        if !status.success() {
+            let msg = stderr_buf.trim();
+            if msg.is_empty() {
+                return Err(format!("probe exited with {status}"));
+            }
+            return Err(format!("probe exited with {status}: {msg}"));
+        }
+
+        let trimmed = stdout_buf.trim();
+        if trimmed.is_empty() {
+            return Err("empty stdout from deep probe".to_string());
+        }
+
+        let mut val: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|e| format!("invalid JSON: {e}"))?;
+        if val.get("schema").and_then(|s| s.as_str()) != Some(SCHEMA_DEEP_PROBE) {
+            return Err("unexpected deep probe schema".to_string());
+        }
+        if redact {
+            scrub_deep_probe_redaction(&mut val);
+        }
+        Ok(val)
+    }
+}
+
+fn emit_alarm(
+    alarm: &AlarmEvent,
+    alarms_log: &Path,
+    out_lock: &Arc<Mutex<()>>,
+    emit_stdout: bool,
+    broken_pipe: &Arc<AtomicBool>,
+) {
+    let _guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
+    dispatch_alarm(alarm, alarms_log);
+    if emit_stdout && let Ok(line) = serde_json::to_string(alarm) {
+        let stdout = io::stdout();
+        let mut handle = stdout.lock();
+        if let Err(e) = writeln!(handle, "{line}")
+            && e.kind() == io::ErrorKind::BrokenPipe
+        {
+            broken_pipe.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+pub fn dispatch_triggered_alarm(
+    triggered: TriggeredAlarm,
+    runner: Option<&DeepProbeRunner>,
+    alarms_log: &Path,
+    out_lock: &Arc<Mutex<()>>,
+    emit_stdout: bool,
+) -> Option<JoinHandle<()>> {
+    let broken_pipe = Arc::new(AtomicBool::new(false));
+    dispatch_triggered_alarm_checked(
+        triggered,
+        runner,
+        alarms_log,
+        out_lock,
+        emit_stdout,
+        &broken_pipe,
+    )
+}
+
+pub fn dispatch_triggered_alarm_checked(
+    mut triggered: TriggeredAlarm,
+    runner: Option<&DeepProbeRunner>,
+    alarms_log: &Path,
+    out_lock: &Arc<Mutex<()>>,
+    emit_stdout: bool,
+    broken_pipe: &Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    let Some(runner) = runner.filter(|_| triggered.deep_probe) else {
+        emit_alarm(
+            &triggered.event,
+            alarms_log,
+            out_lock,
+            emit_stdout,
+            broken_pipe,
+        );
+        return None;
+    };
+
+    let Some(guard) = runner.try_acquire() else {
+        let msg = "skipped: probe already in flight";
+        eprintln!("hurld: deep probe {msg}");
+        triggered.event.deep_probe_error = Some(msg.to_string());
+        emit_alarm(
+            &triggered.event,
+            alarms_log,
+            out_lock,
+            emit_stdout,
+            broken_pipe,
+        );
+        return None;
+    };
+
+    let runner = runner.clone();
+    let alarms_log = alarms_log.to_path_buf();
+    let out_lock = Arc::clone(out_lock);
+    let broken_pipe = Arc::clone(broken_pipe);
+    let handle = thread::spawn(move || {
+        let _guard = guard;
+        match runner.run_probe(
+            triggered.deep_probe_duration_ms,
+            triggered.target_cgroup_id.as_deref(),
+            triggered.event.redacted,
+        ) {
+            Ok(report) => triggered.event.deep_probe = Some(report),
+            Err(err) => {
+                eprintln!("hurld: deep probe failed: {err}");
+                triggered.event.deep_probe_error = Some(err);
+            }
+        }
+        emit_alarm(
+            &triggered.event,
+            &alarms_log,
+            &out_lock,
+            emit_stdout,
+            &broken_pipe,
+        );
+    });
+    Some(handle)
 }

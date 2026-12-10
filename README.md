@@ -34,6 +34,8 @@ Use `--mode redacted-tillr` to replace container names with opaque workspace buc
 hurld run --rules rules.toml
 ```
 
+Use `--deep-probe-script <PATH>` to override the Stage 2 `deep_probe.js` script path.
+
 ### Run the alarm watchdog standalone
 
 Evaluate rules once over recent samples or tail live NDJSON:
@@ -43,9 +45,13 @@ hurld watch --rules rules.toml --window-min 10
 hurld watch --rules rules.toml --follow
 ```
 
+In `--follow` mode, `--yeet-bin <PATH>` and `--deep-probe-script <PATH>` configure the Stage 2 deep probe.
+
 Routes in `rules.toml` support `actions = ["log"]`, `"notify"` (`notify-send`), and `"exec"` (pipes `hurld-alarm/v1` JSON to `exec_command` on stdin).
 
 ### On-alarm deep probe
+
+Rules in `rules.toml` can opt into Stage 2 stack sampling with `deep_probe = true` (and optional `deep_probe_duration_ms`). During live `hurld run` and `hurld watch --follow`, `hurld` runs one bounded off-thread probe and attaches the `hurld-deep-probe/v1` report to `hurld-alarm/v1` (or records `deep_probe_error` on failure/skip).
 
 Capture a bounded 5-second cgroup-scoped `perf_event` CPU stack sample and symbolize top hotspots:
 

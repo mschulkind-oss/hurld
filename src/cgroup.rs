@@ -44,6 +44,14 @@ pub fn default_yeet_script() -> PathBuf {
     PathBuf::from("yeet/main.js")
 }
 
+pub fn default_deep_probe_script() -> PathBuf {
+    let installed = home_dir().join(".local/share/hurld/yeet/deep_probe.js");
+    if installed.exists() {
+        return installed;
+    }
+    PathBuf::from("yeet/deep_probe.js")
+}
+
 /// Map cgroup v2 inode ID (string) -> readable container name or "host".
 pub fn build_cgroup_map() -> HashMap<String, String> {
     let mut cid_to_name: Vec<(String, String)> = Vec::new();

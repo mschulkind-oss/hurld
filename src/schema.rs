@@ -2,6 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 pub const SCHEMA_PERF: &str = "hurld/v1";
 pub const SCHEMA_ALARM: &str = "hurld-alarm/v1";
+pub const SCHEMA_DEEP_PROBE: &str = "hurld-deep-probe/v1";
 
 fn default_interval_ms() -> u64 {
     10_000
@@ -91,6 +92,14 @@ pub struct DefaultsConfig {
     pub cooldown_sec: f64,
     #[serde(default = "default_alarms_log_str")]
     pub alarms_log: String,
+    #[serde(default = "default_deep_probe_duration_ms")]
+    pub deep_probe_duration_ms: u64,
+    #[serde(default = "default_deep_probe_freq")]
+    pub deep_probe_freq: u64,
+    #[serde(default = "default_deep_probe_top")]
+    pub deep_probe_top: usize,
+    #[serde(default = "default_deep_probe_timeout_ms")]
+    pub deep_probe_timeout_ms: u64,
 }
 
 impl Default for DefaultsConfig {
@@ -98,6 +107,10 @@ impl Default for DefaultsConfig {
         Self {
             cooldown_sec: default_cooldown_sec(),
             alarms_log: default_alarms_log_str(),
+            deep_probe_duration_ms: default_deep_probe_duration_ms(),
+            deep_probe_freq: default_deep_probe_freq(),
+            deep_probe_top: default_deep_probe_top(),
+            deep_probe_timeout_ms: default_deep_probe_timeout_ms(),
         }
     }
 }
@@ -108,6 +121,22 @@ fn default_cooldown_sec() -> f64 {
 
 fn default_alarms_log_str() -> String {
     "~/.local/state/hurld/alarms.ndjson".to_string()
+}
+
+fn default_deep_probe_duration_ms() -> u64 {
+    5000
+}
+
+fn default_deep_probe_freq() -> u64 {
+    499
+}
+
+fn default_deep_probe_top() -> usize {
+    10
+}
+
+fn default_deep_probe_timeout_ms() -> u64 {
+    15_000
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -129,6 +158,10 @@ pub struct RuleConfig {
     #[serde(default)]
     pub comms: Vec<String>,
     pub route_owner: Option<String>,
+    #[serde(default)]
+    pub deep_probe: bool,
+    #[serde(default)]
+    pub deep_probe_duration_ms: Option<u64>,
 }
 
 fn default_scope_kind() -> String {
@@ -161,7 +194,7 @@ fn default_actions() -> Vec<String> {
     vec!["log".to_string()]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AlarmEvent {
     pub schema: String,
     pub ts: String,
@@ -179,6 +212,10 @@ pub struct AlarmEvent {
     pub exec_command: Option<Vec<String>>,
     pub redacted: bool,
     pub details: AlarmDetails,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_probe: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_probe_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -5,8 +5,15 @@
 [defaults]
 cooldown_sec = 1800
 alarms_log = "~/.local/state/hurld/alarms.ndjson"
+# Optional Stage 2 on-alarm deep-probe defaults:
+# deep_probe_duration_ms = 5000
+# deep_probe_freq = 499
+# deep_probe_top = 10
+# deep_probe_timeout_ms = 15000
 
 # ------------------------------------------------------------------ Rules
+# Any rule may set deep_probe = true (and optional deep_probe_duration_ms)
+# to attach Stage 2 stack hotspots when firing in live mode.
 
 [[rules]]
 id = "btrfs-wlock-storm"

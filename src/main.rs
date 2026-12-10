@@ -1,20 +1,24 @@
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
 use hurld::cgroup::{
-    build_cgroup_map, default_alarms_log, default_metrics_log, default_rules_path,
-    default_yeet_script, expand_tilde,
+    build_cgroup_map, default_alarms_log, default_deep_probe_script, default_metrics_log,
+    default_rules_path, default_yeet_script, expand_tilde,
 };
 use hurld::schema::PerfRecord;
 use hurld::sink::{DEFAULT_MAX_BYTES, RotatingSink};
 use hurld::summary::{SummaryMode, load_records, summarize};
 use hurld::tailer::LogTailer;
-use hurld::watchdog::{WatchdogEngine, dispatch_alarm, load_rules};
+use hurld::watchdog::{
+    DeepProbeRunner, WatchdogEngine, dispatch_alarm, dispatch_triggered_alarm_checked, load_rules,
+};
 
 #[derive(Parser)]
 #[command(
@@ -45,6 +49,8 @@ enum Commands {
         max_bytes: u64,
         #[arg(long)]
         rules: Option<PathBuf>,
+        #[arg(long)]
+        deep_probe_script: Option<PathBuf>,
     },
     /// Size-bounded rotating NDJSON log sink reading from stdin
     Sink {
@@ -63,6 +69,10 @@ enum Commands {
         follow: bool,
         #[arg(long, default_value_t = 10.0)]
         window_min: f64,
+        #[arg(long, default_value = "yeet")]
+        yeet_bin: PathBuf,
+        #[arg(long)]
+        deep_probe_script: Option<PathBuf>,
     },
     /// Summarize recent hurld telemetry
     Summary {
@@ -137,6 +147,8 @@ fn cmd_watch(
     rules: Option<PathBuf>,
     follow: bool,
     window_min: f64,
+    yeet_bin: PathBuf,
+    deep_probe_script: Option<PathBuf>,
 ) -> Result<(), String> {
     let input_path = input.unwrap_or_else(default_metrics_log);
     let rules_path = rules.unwrap_or_else(default_rules_path);
@@ -147,6 +159,8 @@ fn cmd_watch(
     } else {
         expand_tilde(&cfg.defaults.alarms_log)
     };
+    let dp_script = deep_probe_script.unwrap_or_else(default_deep_probe_script);
+    let runner = DeepProbeRunner::new(yeet_bin, dp_script, cfg.defaults.clone());
     let mut engine = WatchdogEngine::new(cfg, build_cgroup_map());
 
     if !follow {
@@ -171,9 +185,15 @@ fn cmd_watch(
         thread::sleep(Duration::from_secs(1));
     }
 
+    let out_lock = Arc::new(Mutex::new(()));
+    let broken_pipe = Arc::new(AtomicBool::new(false));
+    let mut active_probe: Option<JoinHandle<()>> = None;
     let mut tailer = LogTailer::new(&input_path, true);
     let mut last_cg_refresh = Instant::now();
     loop {
+        if broken_pipe.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         match tailer.readline() {
             Ok(Some(line)) => {
                 let trimmed = line.trim();
@@ -183,11 +203,23 @@ fn cmd_watch(
                 let Ok(rec) = serde_json::from_str::<PerfRecord>(trimmed) else {
                     continue;
                 };
-                for alarm in engine.process_record(&rec) {
-                    dispatch_alarm(&alarm, &alarms_log);
-                    if let Ok(out) = serde_json::to_string(&alarm)
-                        && write_stdout_line(&out)? == StdoutWrite::BrokenPipe
+                for triggered in engine.process_record_with_context(&rec) {
+                    if active_probe.as_ref().is_some_and(|h| h.is_finished())
+                        && let Some(h) = active_probe.take()
                     {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = dispatch_triggered_alarm_checked(
+                        triggered,
+                        Some(&runner),
+                        &alarms_log,
+                        &out_lock,
+                        true,
+                        &broken_pipe,
+                    ) {
+                        active_probe = Some(h);
+                    }
+                    if broken_pipe.load(Ordering::SeqCst) {
                         return Ok(());
                     }
                 }
@@ -213,11 +245,13 @@ fn cmd_run(
     output: Option<PathBuf>,
     max_bytes: u64,
     rules: Option<PathBuf>,
+    deep_probe_script: Option<PathBuf>,
 ) -> Result<(), String> {
     if max_bytes == 0 {
         return Err("--max-bytes must be positive".to_string());
     }
     let script_path = script.unwrap_or_else(default_yeet_script);
+    let dp_script = deep_probe_script.unwrap_or_else(default_deep_probe_script);
     let output_path = output.unwrap_or_else(default_metrics_log);
     let rules_path = rules.unwrap_or_else(default_rules_path);
 
@@ -228,6 +262,7 @@ fn cmd_run(
     } else {
         expand_tilde(&cfg.defaults.alarms_log)
     };
+    let runner = DeepProbeRunner::new(yeet_bin.clone(), dp_script, cfg.defaults.clone());
     let mut engine = WatchdogEngine::new(cfg, build_cgroup_map());
     let mut sink = RotatingSink::new(&output_path, max_bytes)
         .map_err(|e| format!("failed to open sink {}: {e}", output_path.display()))?;
@@ -252,8 +287,16 @@ fn cmd_run(
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::new();
     let mut last_cg_refresh = Instant::now();
+    let out_lock = Arc::new(Mutex::new(()));
+    let broken_pipe = Arc::new(AtomicBool::new(false));
+    let mut active_probe: Option<JoinHandle<()>> = None;
 
     loop {
+        if broken_pipe.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(());
+        }
         buf.clear();
         let n = reader
             .read_until(b'\n', &mut buf)
@@ -274,11 +317,23 @@ fn cmd_run(
             if trimmed.starts_with('{')
                 && let Ok(rec) = serde_json::from_str::<PerfRecord>(trimmed)
             {
-                for alarm in engine.process_record(&rec) {
-                    dispatch_alarm(&alarm, &alarms_log);
-                    if let Ok(out) = serde_json::to_string(&alarm)
-                        && write_stdout_line(&out)? == StdoutWrite::BrokenPipe
+                for triggered in engine.process_record_with_context(&rec) {
+                    if active_probe.as_ref().is_some_and(|h| h.is_finished())
+                        && let Some(h) = active_probe.take()
                     {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = dispatch_triggered_alarm_checked(
+                        triggered,
+                        Some(&runner),
+                        &alarms_log,
+                        &out_lock,
+                        true,
+                        &broken_pipe,
+                    ) {
+                        active_probe = Some(h);
+                    }
+                    if broken_pipe.load(Ordering::SeqCst) {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Ok(());
@@ -286,6 +341,10 @@ fn cmd_run(
                 }
             }
         }
+    }
+
+    if let Some(h) = active_probe.take() {
+        let _ = h.join();
     }
 
     let status = child
@@ -308,14 +367,33 @@ fn main() -> ExitCode {
             output,
             max_bytes,
             rules,
-        } => cmd_run(yeet_bin, script, interval_ms, top, output, max_bytes, rules),
+            deep_probe_script,
+        } => cmd_run(
+            yeet_bin,
+            script,
+            interval_ms,
+            top,
+            output,
+            max_bytes,
+            rules,
+            deep_probe_script,
+        ),
         Commands::Sink { output, max_bytes } => cmd_sink(output, max_bytes),
         Commands::Watch {
             input,
             rules,
             follow,
             window_min,
-        } => cmd_watch(input, rules, follow, window_min),
+            yeet_bin,
+            deep_probe_script,
+        } => cmd_watch(
+            input,
+            rules,
+            follow,
+            window_min,
+            yeet_bin,
+            deep_probe_script,
+        ),
         Commands::Summary {
             input,
             window_min,
