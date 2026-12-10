@@ -1,4 +1,5 @@
-use std::io::{self, BufRead, BufReader, Write};
+use std::env;
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,25 +7,37 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use hurld::cgroup::{
     build_cgroup_map, default_alarms_log, default_deep_probe_script, default_metrics_log,
     default_rules_path, default_yeet_script, expand_tilde,
 };
+use hurld::cli_docs::{build_docs_json, build_schema_v1, format_docs_index, format_docs_reference};
 use hurld::schema::PerfRecord;
 use hurld::sink::{DEFAULT_MAX_BYTES, RotatingSink};
-use hurld::summary::{SummaryMode, load_records, summarize};
+use hurld::summary::{SummaryMode, build_summary_report, format_summary_table, load_records};
 use hurld::tailer::LogTailer;
 use hurld::watchdog::{
     DeepProbeRunner, WatchdogEngine, dispatch_alarm, dispatch_triggered_alarm_checked, load_rules,
 };
 
+const ROOT_AFTER_HELP: &str = "\
+Examples:
+  hurld run --rules rules.toml
+  hurld summary --window-min 10 --json
+  hurld watch --rules rules.toml --window-min 10
+
+More:
+  hurld docs                Task-grouped command index
+  hurld docs --output json  Machine-readable command and flag index";
+
 #[derive(Parser)]
 #[command(
     name = "hurld",
     version,
-    about = "Always-on eBPF host performance telemetry and sustained-window alarm watchdog"
+    about = "Always-on eBPF host performance telemetry and sustained-window alarm watchdog",
+    after_help = ROOT_AFTER_HELP
 )]
 struct Cli {
     #[command(subcommand)]
@@ -52,13 +65,6 @@ enum Commands {
         #[arg(long)]
         deep_probe_script: Option<PathBuf>,
     },
-    /// Size-bounded rotating NDJSON log sink reading from stdin
-    Sink {
-        #[arg(long)]
-        output: Option<PathBuf>,
-        #[arg(long, default_value_t = DEFAULT_MAX_BYTES)]
-        max_bytes: u64,
-    },
     /// Evaluate sustained-window alarm rules over metrics.ndjson
     Watch {
         #[arg(long)]
@@ -82,7 +88,36 @@ enum Commands {
         window_min: f64,
         #[arg(long, value_enum, default_value_t = CliSummaryMode::Host)]
         mode: CliSummaryMode,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
     },
+    /// Size-bounded rotating NDJSON log sink reading from stdin
+    Sink {
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long, default_value_t = DEFAULT_MAX_BYTES)]
+        max_bytes: u64,
+    },
+    /// Browse task-grouped command docs or generate a flag reference
+    Docs {
+        #[arg(long, conflicts_with_all = ["json", "output"])]
+        reference: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, value_enum)]
+        output: Option<OutputFormat>,
+    },
+    /// Emit Goldfish CLI Schema v1 JSON
+    #[command(name = "__schema", hide = true)]
+    Schema,
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum OutputFormat {
+    Table,
+    Json,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -120,25 +155,76 @@ fn write_stdout_line(line: &str) -> Result<StdoutWrite, String> {
     write_line_to(&mut handle, line).map_err(|e| format!("stdout write error: {e}"))
 }
 
-fn cmd_sink(output: Option<PathBuf>, max_bytes: u64) -> Result<(), String> {
+fn cli_color_choice() -> ColorChoice {
+    let no_color = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    if no_color || !io::stdout().is_terminal() || !io::stderr().is_terminal() {
+        ColorChoice::Never
+    } else {
+        ColorChoice::Auto
+    }
+}
+
+type CmdResult = Result<(), (u8, String)>;
+
+fn cmd_sink(output: Option<PathBuf>, max_bytes: u64) -> CmdResult {
     if max_bytes == 0 {
-        return Err("--max-bytes must be positive".to_string());
+        return Err((2, "--max-bytes must be positive".to_string()));
     }
     let path = output.unwrap_or_else(default_metrics_log);
     let mut sink =
-        RotatingSink::new(path, max_bytes).map_err(|e| format!("failed to open sink: {e}"))?;
+        RotatingSink::new(path, max_bytes).map_err(|e| (1, format!("failed to open sink: {e}")))?;
     let stdin = io::stdin();
     sink.copy_stream(stdin.lock())
-        .map_err(|e| format!("sink copy error: {e}"))?;
+        .map_err(|e| (1, format!("sink copy error: {e}")))?;
     Ok(())
 }
 
-fn cmd_summary(input: Option<PathBuf>, window_min: f64, mode: SummaryMode) -> Result<(), String> {
+fn cmd_summary(
+    input: Option<PathBuf>,
+    window_min: f64,
+    mode: SummaryMode,
+    as_json: bool,
+) -> CmdResult {
+    if !window_min.is_finite() || window_min <= 0.0 {
+        return Err((
+            2,
+            "--window-min must be a positive finite number".to_string(),
+        ));
+    }
     let path = input.unwrap_or_else(default_metrics_log);
     let cg_map = build_cgroup_map();
     let records = load_records(&path, window_min, None);
-    let summary = summarize(&records, &cg_map, mode);
-    let _ = write_stdout_line(&summary)?;
+    let report = build_summary_report(&records, &cg_map, mode, window_min);
+    let out = if as_json {
+        serde_json::to_string(&report)
+            .map_err(|e| (1, format!("failed to serialize summary: {e}")))?
+    } else {
+        format_summary_table(&report)
+    };
+    write_stdout_line(&out).map_err(|e| (1, e))?;
+    Ok(())
+}
+
+fn cmd_docs(reference: bool, as_json: bool) -> CmdResult {
+    let cmd = Cli::command();
+    let out = if reference {
+        format_docs_reference(&cmd)
+    } else if as_json {
+        let docs = build_docs_json(&cmd);
+        serde_json::to_string(&docs).map_err(|e| (1, format!("failed to serialize docs: {e}")))?
+    } else {
+        format_docs_index(&cmd)
+    };
+    write_stdout_line(&out).map_err(|e| (1, e))?;
+    Ok(())
+}
+
+fn cmd_schema() -> CmdResult {
+    let cmd = Cli::command();
+    let schema = build_schema_v1(&cmd);
+    let out = serde_json::to_string(&schema)
+        .map_err(|e| (1, format!("failed to serialize schema: {e}")))?;
+    write_stdout_line(&out).map_err(|e| (1, e))?;
     Ok(())
 }
 
@@ -357,8 +443,9 @@ fn cmd_run(
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let res = match cli.command {
+    let matches = Cli::command().color(cli_color_choice()).get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let res: CmdResult = match cli.command {
         Commands::Run {
             yeet_bin,
             script,
@@ -368,16 +455,23 @@ fn main() -> ExitCode {
             max_bytes,
             rules,
             deep_probe_script,
-        } => cmd_run(
-            yeet_bin,
-            script,
-            interval_ms,
-            top,
-            output,
-            max_bytes,
-            rules,
-            deep_probe_script,
-        ),
+        } => {
+            if max_bytes == 0 {
+                Err((2, "--max-bytes must be positive".to_string()))
+            } else {
+                cmd_run(
+                    yeet_bin,
+                    script,
+                    interval_ms,
+                    top,
+                    output,
+                    max_bytes,
+                    rules,
+                    deep_probe_script,
+                )
+                .map_err(|e| (1, e))
+            }
+        }
         Commands::Sink { output, max_bytes } => cmd_sink(output, max_bytes),
         Commands::Watch {
             input,
@@ -393,19 +487,33 @@ fn main() -> ExitCode {
             window_min,
             yeet_bin,
             deep_probe_script,
-        ),
+        )
+        .map_err(|e| (1, e)),
         Commands::Summary {
             input,
             window_min,
             mode,
-        } => cmd_summary(input, window_min, mode.into()),
+            json,
+            output,
+        } => cmd_summary(
+            input,
+            window_min,
+            mode.into(),
+            json || output == OutputFormat::Json,
+        ),
+        Commands::Docs {
+            reference,
+            json,
+            output,
+        } => cmd_docs(reference, json || output == Some(OutputFormat::Json)),
+        Commands::Schema => cmd_schema(),
     };
 
     match res {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
+        Err((code, msg)) => {
             eprintln!("hurld: {msg}");
-            ExitCode::FAILURE
+            ExitCode::from(code)
         }
     }
 }

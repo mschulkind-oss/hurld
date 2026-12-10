@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use hurld::schema::{Hotspot, PerfRecord, SCHEMA_PERF};
-use hurld::summary::{SummaryMode, summarize};
+use hurld::summary::{
+    SCHEMA_SUMMARY, SummaryMode, build_summary_report, format_summary_table, summarize,
+};
 
 #[test]
 fn redacted_tillr_strips_container_names_and_non_tillr_comms() {
@@ -42,4 +44,52 @@ fn redacted_tillr_strips_container_names_and_non_tillr_comms() {
     let host_out = summarize(&records, &cg_map, SummaryMode::Host);
     assert!(host_out.contains("yolo-project-alpha-private"));
     assert!(host_out.contains("secret-app"));
+}
+
+#[test]
+fn build_summary_report_empty_window_produces_zero_samples_and_empty_rows() {
+    let cg_map = HashMap::new();
+    let report = build_summary_report(&[], &cg_map, SummaryMode::Host, 10.0);
+    assert_eq!(report.schema, SCHEMA_SUMMARY);
+    assert_eq!(report.mode, "host");
+    assert_eq!(report.window_min, 10.0);
+    assert_eq!(report.samples, 0);
+    assert_eq!(report.span_sec, 0.0);
+    assert!(report.rows.is_empty());
+    assert_eq!(format_summary_table(&report), "No hurld records in window.");
+}
+
+#[test]
+fn build_summary_report_populates_schema_and_rates() {
+    let records = vec![PerfRecord {
+        schema: SCHEMA_PERF.to_string(),
+        ts: "2026-12-10T04:20:00Z".to_string(),
+        interval_ms: 10_000,
+        hotspots: vec![Hotspot {
+            cgroup_id: "111".to_string(),
+            comm: "git".to_string(),
+            unlink: 1000,
+            rename: 50,
+            exec: 20,
+            btrfs_wlock: 400,
+            stalls_50ms: 2,
+            max_stall_ms: 150,
+            ..Default::default()
+        }],
+    }];
+    let cg_map = HashMap::from([("111".to_string(), "yolo-secret-ws".to_string())]);
+    let report = build_summary_report(&records, &cg_map, SummaryMode::RedactedTillr, 5.0);
+    assert_eq!(report.schema, SCHEMA_SUMMARY);
+    assert_eq!(report.mode, "redacted-tillr");
+    assert_eq!(report.samples, 1);
+    assert_eq!(report.span_sec, 10.0);
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(report.rows[0].scope, "ws-1");
+    assert_eq!(report.rows[0].comm, "git");
+    assert_eq!(report.rows[0].unlink_per_s, 100.0);
+    assert_eq!(report.rows[0].rename_per_s, 5.0);
+    assert_eq!(report.rows[0].exec_per_s, 2.0);
+    assert_eq!(report.rows[0].btrfs_wlock_per_s, 40.0);
+    assert_eq!(report.rows[0].stalls_50ms, 2);
+    assert_eq!(report.rows[0].max_stall_ms, 150);
 }

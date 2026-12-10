@@ -4,8 +4,11 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
 
 use crate::schema::{PerfRecord, SCHEMA_PERF};
+
+pub const SCHEMA_SUMMARY: &str = "hurld-summary/v1";
 
 const TILLR_COMMS: &[&str] = &[
     "git",
@@ -73,6 +76,28 @@ pub fn load_records(path: &Path, window_min: f64, now: Option<DateTime<Utc>>) ->
     records
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SummaryRow {
+    pub scope: String,
+    pub comm: String,
+    pub unlink_per_s: f64,
+    pub rename_per_s: f64,
+    pub exec_per_s: f64,
+    pub btrfs_wlock_per_s: f64,
+    pub stalls_50ms: u64,
+    pub max_stall_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SummaryReport {
+    pub schema: String,
+    pub mode: String,
+    pub window_min: f64,
+    pub samples: usize,
+    pub span_sec: f64,
+    pub rows: Vec<SummaryRow>,
+}
+
 #[derive(Default)]
 struct AggRow {
     unlink: u64,
@@ -83,13 +108,21 @@ struct AggRow {
     max_stall_ms: u64,
 }
 
-pub fn summarize(
+pub fn build_summary_report(
     records: &[PerfRecord],
     cg_map: &HashMap<String, String>,
     mode: SummaryMode,
-) -> String {
+    window_min: f64,
+) -> SummaryReport {
     if records.is_empty() {
-        return "No hurld records in window.".to_string();
+        return SummaryReport {
+            schema: SCHEMA_SUMMARY.to_string(),
+            mode: mode.as_str().to_string(),
+            window_min,
+            samples: 0,
+            span_sec: 0.0,
+            rows: Vec::new(),
+        };
     }
 
     let total_sec_raw: f64 = records.iter().map(|r| r.interval_ms as f64).sum::<f64>() / 1000.0;
@@ -140,20 +173,48 @@ pub fn summarize(
         }
     }
 
-    let mut rows: Vec<((String, String), AggRow)> = agg.into_iter().collect();
-    rows.sort_by(|a, b| {
+    let mut raw_rows: Vec<((String, String), AggRow)> = agg.into_iter().collect();
+    raw_rows.sort_by(|a, b| {
         let score = |v: &AggRow| -> u64 {
             v.stalls_50ms * 5000 + v.btrfs_wlock * 2 + v.unlink + v.rename * 5 + v.exec * 20
         };
         score(&b.1).cmp(&score(&a.1)).then_with(|| a.0.cmp(&b.0))
     });
 
+    let rows = raw_rows
+        .into_iter()
+        .take(25)
+        .map(|((scope, comm), v)| SummaryRow {
+            scope,
+            comm,
+            unlink_per_s: v.unlink as f64 / total_sec,
+            rename_per_s: v.rename as f64 / total_sec,
+            exec_per_s: v.exec as f64 / total_sec,
+            btrfs_wlock_per_s: v.btrfs_wlock as f64 / total_sec,
+            stalls_50ms: v.stalls_50ms,
+            max_stall_ms: v.max_stall_ms,
+        })
+        .collect();
+
+    SummaryReport {
+        schema: SCHEMA_SUMMARY.to_string(),
+        mode: mode.as_str().to_string(),
+        window_min,
+        samples: records.len(),
+        span_sec: total_sec,
+        rows,
+    }
+}
+
+pub fn format_summary_table(report: &SummaryReport) -> String {
+    if report.samples == 0 {
+        return "No hurld records in window.".to_string();
+    }
+
     let mut lines = vec![
         format!(
             "hurld summary (mode={}, samples={}, span={:.0}s)",
-            mode.as_str(),
-            records.len(),
-            total_sec
+            report.mode, report.samples, report.span_sec
         ),
         format!(
             "{:34} {:16} {:>9} {:>7} {:>7} {:>9} {:>7} {:>7}",
@@ -161,21 +222,29 @@ pub fn summarize(
         ),
     ];
 
-    for ((lbl, comm), v) in rows.into_iter().take(25) {
-        let lbl_trunc: String = lbl.chars().take(34).collect();
-        let comm_trunc: String = comm.chars().take(16).collect();
+    for row in &report.rows {
+        let lbl_trunc: String = row.scope.chars().take(34).collect();
+        let comm_trunc: String = row.comm.chars().take(16).collect();
         lines.push(format!(
             "{:<34} {:<16} {:>9.1} {:>7.1} {:>7.1} {:>9.1} {:>7} {:>7}",
             lbl_trunc,
             comm_trunc,
-            v.unlink as f64 / total_sec,
-            v.rename as f64 / total_sec,
-            v.exec as f64 / total_sec,
-            v.btrfs_wlock as f64 / total_sec,
-            v.stalls_50ms,
-            v.max_stall_ms
+            row.unlink_per_s,
+            row.rename_per_s,
+            row.exec_per_s,
+            row.btrfs_wlock_per_s,
+            row.stalls_50ms,
+            row.max_stall_ms
         ));
     }
 
     lines.join("\n")
+}
+
+pub fn summarize(
+    records: &[PerfRecord],
+    cg_map: &HashMap<String, String>,
+    mode: SummaryMode,
+) -> String {
+    format_summary_table(&build_summary_report(records, cg_map, mode, 5.0))
 }
