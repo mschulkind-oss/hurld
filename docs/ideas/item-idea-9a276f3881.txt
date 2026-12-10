@@ -1,0 +1,1 @@
+M4: Disk headroom/growth rate & CPU churn alerting plus documented exec agent-alert routing recipe (HURLD-2) — monitor configured mountpoints for free-space % and GiB/min growth, track per-cgroup/comm CPU churn alongside VFS/D-state metrics, and document an exec route recipe for hurld-alarm/v1 agent routing

@@ -20,3 +20,10 @@ Living roadmap for `hurld` (eBPF host flight recorder via `yeet` + Rust watchdog
 - **Live rules reload:** Support `SIGHUP` in `hurld run` and `hurld watch --follow` to reload `rules.toml` without dropping sustained-window state.
 - **Cgroup refresh backoff:** Avoid redundant `podman ps` + `/sys/fs/cgroup` walks when no new unknown `cgroup_id`s appear.
 - [Harden daemon lifecycle with signal reaping, live rules reload, and cgroup backoff](design/daemon-lifecycle-hardening.md) — isolates the `yeet` collector in its own process group with a `libc` self-pipe for graceful `SIGTERM`/`SIGINT` reaping and `RotatingSink` flush, adds atomic state-preserving `SIGHUP` reload of `rules.toml` (with `ExecReload` in `hurld.service.in`), and replaces the fixed 60 s cgroup walk with exponential steady-state and unknown-ID backoff.
+
+## M4 — Disk Headroom, CPU Churn & Exec Agent-Alert Routing
+
+- **Disk headroom & growth rate:** Sample configured mountpoints via `statvfs(2)` inside `hurld run` and alert on low free-space percentage (`disk_free_pct`) and sustained GiB/min growth (`disk_growth_gib_per_min`).
+- **Per-cgroup/comm CPU churn:** Track on-CPU time (`cpu_pct`) and context-switch rate (`ctx_switch_per_s`) inside the existing `sched_switch` BPF tracepoint alongside VFS and `D`-state metrics, surfaced in both `WatchdogEngine` and `hurld summary`.
+- **Exec agent-alert routing recipe:** Publish a standalone `exec` route recipe for piping `hurld-alarm/v1` JSON to external agent or ticketing bridges with redaction and timeout safety.
+- [Monitor disk headroom and CPU churn and document exec agent-alert routing](design/disk-cpu-churn-and-exec-routing.md) — specifies `statvfs` mountpoint sampling and sliding-window growth-rate evaluation, `sched_switch` CPU churn telemetry across BPF/aggregator/watchdog/summary, and the standalone `docs/recipes/exec-agent-routing.md` guide.
