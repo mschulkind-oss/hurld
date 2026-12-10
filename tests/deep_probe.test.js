@@ -230,14 +230,14 @@ test("redactReport replaces cgroup paths and cgroup IDs with consistent opaque w
     durationMs: 5000,
     freq: 499,
     topN: 10,
-    cgroupPath: "/sys/fs/cgroup/yolo-jail-secret-project.scope",
+    cgroupPath: "/sys/fs/cgroup/container-secret-project.scope",
     cgroupId: "7001",
     redactCgroups: false,
   });
 
   const redacted = redactReport(raw);
   assert.equal(raw.redacted, false);
-  assert.equal(raw.target.cgroup_path, "/sys/fs/cgroup/yolo-jail-secret-project.scope");
+  assert.equal(raw.target.cgroup_path, "/sys/fs/cgroup/container-secret-project.scope");
 
   assert.equal(redacted.redacted, true);
   assert.equal(redacted.target.cgroup_path, "ws-1");
