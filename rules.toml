@@ -1,0 +1,105 @@
+# Declarative alarm rules & event routes for hurld watchdog.
+# Start with actions = ["log"] (shadow mode) to verify signal quality,
+# then add "exec" or "notify" to any route to enable live paging.
+
+[defaults]
+cooldown_sec = 1800
+alarms_log = "~/.local/state/hurld/alarms.ndjson"
+
+# ------------------------------------------------------------------ Rules
+
+[[rules]]
+id = "btrfs-wlock-storm"
+description = "Sustained exclusive btrfs_tree_lock_nested write-lock storm"
+metric = "btrfs_wlock_per_s"
+scope = "per_comm"
+threshold = 10000.0
+consecutive = 3
+severity = "major"
+
+[[rules]]
+id = "unlink-storm"
+description = "Sustained high VFS unlink rate"
+metric = "unlink_per_s"
+scope = "per_comm"
+threshold = 2000.0
+consecutive = 3
+severity = "major"
+
+[[rules]]
+id = "dstate-stall-burst"
+description = "Multiple uninterruptible D-state stalls >=50ms"
+metric = "stalls_50ms"
+scope = "per_comm"
+threshold = 5.0
+consecutive = 2
+severity = "major"
+
+[[rules]]
+id = "dstate-long-stall"
+description = "Single D-state stall >= 500ms"
+metric = "max_stall_ms"
+scope = "per_comm"
+threshold = 500.0
+consecutive = 1
+severity = "blocker"
+
+[[rules]]
+id = "exec-polling-storm"
+description = "Sustained high execve rate from one process class (polling loop)"
+metric = "exec_per_s"
+scope = "per_comm"
+threshold = 50.0
+consecutive = 6
+severity = "minor"
+
+[[rules]]
+id = "rename-storm"
+description = "Sustained atomic-rename loop"
+metric = "rename_per_s"
+scope = "per_comm"
+threshold = 15.0
+consecutive = 6
+severity = "minor"
+
+[[rules]]
+id = "container-wlock-budget"
+description = "Aggregate build/VCS btrfs write locks across containers"
+metric = "btrfs_wlock_per_s"
+scope = "comm_group"
+comms = ["git", "go", "cargo"]
+threshold = 20000.0
+consecutive = 3
+severity = "major"
+route_owner = "containers"
+
+[[rules]]
+id = "nix-daemon-dstate-stall"
+description = "Nix daemon or worker stalled in uninterruptible D-state >= 500ms"
+metric = "max_stall_ms"
+scope = "comm_group"
+comms = ["nix-daemon", "nix"]
+threshold = 500.0
+consecutive = 1
+severity = "major"
+route_owner = "nix"
+
+# ------------------------------------------------------------------ Routes
+
+[[routes]]
+name = "containers"
+comm_prefixes = ["git", "go", "cargo"]
+cgroup_prefixes = ["yolo-"]
+redact_cgroups = true
+actions = ["log"]
+
+[[routes]]
+name = "nix"
+comm_prefixes = ["nix-daemon", "nix"]
+redact_cgroups = false
+actions = ["log"]
+
+[[routes]]
+name = "default"
+redact_cgroups = false
+actions = ["log"]

@@ -1,0 +1,6 @@
+/target/
+bin/
+bpf/vmlinux.h
+.venv/
+node_modules/
+yolo-jail.local.jsonc
