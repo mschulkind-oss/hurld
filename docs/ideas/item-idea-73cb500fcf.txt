@@ -1,0 +1,1 @@
+M3: Daemon lifecycle & operational hardening — graceful SIGTERM/SIGINT child-process-group reaping and sink flush in hurld run, SIGHUP live rules.toml reload without dropping sustained-window state, and cgroup refresh backoff when no unknown cgroup_ids appear
