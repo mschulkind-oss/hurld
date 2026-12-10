@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
@@ -90,6 +90,26 @@ impl From<CliSummaryMode> for SummaryMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdoutWrite {
+    Ok,
+    BrokenPipe,
+}
+
+fn write_line_to<W: Write>(writer: &mut W, line: &str) -> io::Result<StdoutWrite> {
+    match writeln!(writer, "{line}") {
+        Ok(()) => Ok(StdoutWrite::Ok),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(StdoutWrite::BrokenPipe),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_stdout_line(line: &str) -> Result<StdoutWrite, String> {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    write_line_to(&mut handle, line).map_err(|e| format!("stdout write error: {e}"))
+}
+
 fn cmd_sink(output: Option<PathBuf>, max_bytes: u64) -> Result<(), String> {
     if max_bytes == 0 {
         return Err("--max-bytes must be positive".to_string());
@@ -107,7 +127,8 @@ fn cmd_summary(input: Option<PathBuf>, window_min: f64, mode: SummaryMode) -> Re
     let path = input.unwrap_or_else(default_metrics_log);
     let cg_map = build_cgroup_map();
     let records = load_records(&path, window_min, None);
-    println!("{}", summarize(&records, &cg_map, mode));
+    let summary = summarize(&records, &cg_map, mode);
+    let _ = write_stdout_line(&summary)?;
     Ok(())
 }
 
@@ -134,8 +155,10 @@ fn cmd_watch(
         for rec in &records {
             for alarm in engine.process_record(rec) {
                 dispatch_alarm(&alarm, &alarms_log);
-                if let Ok(line) = serde_json::to_string(&alarm) {
-                    println!("{line}");
+                if let Ok(line) = serde_json::to_string(&alarm)
+                    && write_stdout_line(&line)? == StdoutWrite::BrokenPipe
+                {
+                    return Ok(());
                 }
                 total_fired += 1;
             }
@@ -162,8 +185,10 @@ fn cmd_watch(
                 };
                 for alarm in engine.process_record(&rec) {
                     dispatch_alarm(&alarm, &alarms_log);
-                    if let Ok(out) = serde_json::to_string(&alarm) {
-                        println!("{out}");
+                    if let Ok(out) = serde_json::to_string(&alarm)
+                        && write_stdout_line(&out)? == StdoutWrite::BrokenPipe
+                    {
+                        return Ok(());
                     }
                 }
             }
@@ -251,8 +276,12 @@ fn cmd_run(
             {
                 for alarm in engine.process_record(&rec) {
                     dispatch_alarm(&alarm, &alarms_log);
-                    if let Ok(out) = serde_json::to_string(&alarm) {
-                        println!("{out}");
+                    if let Ok(out) = serde_json::to_string(&alarm)
+                        && write_stdout_line(&out)? == StdoutWrite::BrokenPipe
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok(());
                     }
                 }
             }
@@ -300,5 +329,39 @@ fn main() -> ExitCode {
             eprintln!("hurld: {msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingWriter(io::ErrorKind);
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.0, "simulated write error"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_line_to_handles_ok_broken_pipe_and_other_errors() {
+        let mut buf = Vec::new();
+        assert_eq!(write_line_to(&mut buf, "hello").unwrap(), StdoutWrite::Ok);
+        assert_eq!(buf, b"hello\n");
+
+        let mut broken = FailingWriter(io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            write_line_to(&mut broken, "hello").unwrap(),
+            StdoutWrite::BrokenPipe
+        );
+
+        let mut denied = FailingWriter(io::ErrorKind::PermissionDenied);
+        let err = write_line_to(&mut denied, "hello").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
