@@ -65,7 +65,7 @@ fn test_cfg() -> RulesConfig {
             RouteConfig {
                 name: "containers".to_string(),
                 comm_prefixes: vec!["worker".to_string(), "git".to_string()],
-                cgroup_prefixes: vec!["yolo-".to_string()],
+                cgroup_prefixes: vec!["container-".to_string()],
                 redact_cgroups: true,
                 actions: vec!["log".to_string(), "exec".to_string()],
                 exec_command: Some(vec!["/usr/local/bin/handle-alarm".to_string()]),
@@ -84,7 +84,7 @@ fn test_cfg() -> RulesConfig {
 
 #[test]
 fn sustained_window_cooldown_and_redaction() {
-    let cg = HashMap::from([("111".to_string(), "yolo-project-private".to_string())]);
+    let cg = HashMap::from([("111".to_string(), "container-project-private".to_string())]);
     let mut eng = WatchdogEngine::new(test_cfg(), cg);
     let hot = vec![Hotspot {
         cgroup_id: "111".to_string(),
@@ -169,23 +169,70 @@ fn dispatch_log_and_exec() {
 }
 
 #[test]
-fn nix_daemon_dstate_stall_rule_loads_and_routes() {
+fn shipped_rules_toml_is_generic_and_routes_to_default() {
+    let raw = fs::read_to_string(Path::new("rules.toml")).expect("rules.toml should be readable");
+    assert!(
+        !raw.contains("yolo-") && !raw.contains("nix-daemon"),
+        "shipped rules.toml should remain generic"
+    );
+
     let cfg = load_rules(Path::new("rules.toml")).expect("rules.toml should load");
     let mut eng = WatchdogEngine::new(cfg, HashMap::new());
     let hot = vec![Hotspot {
         cgroup_id: "999".to_string(),
-        comm: "nix-daemon.work".to_string(),
+        comm: "worker".to_string(),
         max_stall_ms: 600,
         ..Default::default()
     }];
     let alarms = eng.process_record(&make_record("2026-12-10T04:00:00Z", hot));
-    let nix_alarm = alarms
+    let stall_alarm = alarms
         .iter()
-        .find(|a| a.rule_id == "nix-daemon-dstate-stall")
-        .expect("nix-daemon-dstate-stall should fire");
-    assert_eq!(nix_alarm.route, "nix");
-    assert_eq!(nix_alarm.severity, "major");
-    assert!(!nix_alarm.redacted);
+        .find(|a| a.rule_id == "dstate-long-stall")
+        .expect("dstate-long-stall should fire");
+    assert_eq!(stall_alarm.route, "default");
+    assert_eq!(stall_alarm.severity, "blocker");
+    assert!(!stall_alarm.redacted);
+}
+
+#[test]
+fn custom_comm_group_rule_routes_to_named_owner() {
+    let toml_cfg = r#"
+[[rules]]
+id = "daemon-dstate-stall"
+description = "Daemon stalled in uninterruptible D-state >= 500ms"
+metric = "max_stall_ms"
+scope = "comm_group"
+comms = ["build-daemon", "worker"]
+threshold = 500.0
+consecutive = 1
+severity = "major"
+route_owner = "daemons"
+
+[[routes]]
+name = "daemons"
+comm_prefixes = ["build-daemon", "worker"]
+redact_cgroups = false
+actions = ["log"]
+"#;
+    let td = TempDir::new().unwrap();
+    let cfg_path = td.path().join("rules.toml");
+    fs::write(&cfg_path, toml_cfg).unwrap();
+    let cfg = load_rules(&cfg_path).expect("custom rules.toml should load");
+    let mut eng = WatchdogEngine::new(cfg, HashMap::new());
+    let hot = vec![Hotspot {
+        cgroup_id: "999".to_string(),
+        comm: "build-daemon.work".to_string(),
+        max_stall_ms: 600,
+        ..Default::default()
+    }];
+    let alarms = eng.process_record(&make_record("2026-12-10T04:00:00Z", hot));
+    let daemon_alarm = alarms
+        .iter()
+        .find(|a| a.rule_id == "daemon-dstate-stall")
+        .expect("daemon-dstate-stall should fire");
+    assert_eq!(daemon_alarm.route, "daemons");
+    assert_eq!(daemon_alarm.severity, "major");
+    assert!(!daemon_alarm.redacted);
 }
 
 #[test]
@@ -204,7 +251,7 @@ route_owner = "redacted"
 id = "custom-group"
 metric = "btrfs_wlock_per_s"
 scope = "comm_group"
-group_scope = "all-jails"
+group_scope = "all-containers"
 comms = ["worker"]
 threshold = 100.0
 consecutive = 1
@@ -230,7 +277,7 @@ actions = ["log"]
 
     let cg = HashMap::from([
         ("0".to_string(), "host".to_string()),
-        ("1".to_string(), "yolo-private".to_string()),
+        ("1".to_string(), "container-private".to_string()),
     ]);
     let mut eng = WatchdogEngine::new(cfg, cg);
     let hot = vec![
@@ -254,7 +301,7 @@ actions = ["log"]
         .collect();
 
     assert!(by_rule_and_scope.contains(&("default-group", "group")));
-    assert!(by_rule_and_scope.contains(&("custom-group", "all-jails")));
+    assert!(by_rule_and_scope.contains(&("custom-group", "all-containers")));
     assert!(by_rule_and_scope.contains(&("host-per-comm", "host")));
     assert!(by_rule_and_scope.contains(&("host-per-comm", "ws-1")));
 }
@@ -273,7 +320,7 @@ fn deep_probe_defaults_and_backwards_compat() {
         "2026-12-10T04:00:00Z",
         vec![Hotspot {
             cgroup_id: "999".to_string(),
-            comm: "nix-daemon".to_string(),
+            comm: "worker".to_string(),
             max_stall_ms: 600,
             ..Default::default()
         }],
@@ -339,7 +386,7 @@ fn redaction_scrubs_target_and_hotspots() {
     let mut report = serde_json::json!({
         "schema": "hurld-deep-probe/v1",
         "redacted": false,
-        "target": { "cgroup_path": "/sys/fs/cgroup/yolo-secret", "cgroup_id": "12345" },
+        "target": { "cgroup_path": "/sys/fs/cgroup/container-secret", "cgroup_id": "12345" },
         "total_samples": 10,
         "top_leaves": [{ "symbol": "ext4_sync", "cgroup_id": "12345", "samples": 5 }],
         "top_stacks": [{ "frames": ["ext4_sync"], "cgroup_id": "ws-1", "samples": 5 }]
@@ -347,7 +394,7 @@ fn redaction_scrubs_target_and_hotspots() {
     scrub_deep_probe_redaction(&mut report);
     assert_eq!(report["redacted"], true);
     let dumped = serde_json::to_string(&report).unwrap();
-    assert!(!dumped.contains("yolo-secret"));
+    assert!(!dumped.contains("container-secret"));
     assert!(!dumped.contains("12345"));
     assert_eq!(report["top_stacks"][0]["cgroup_id"], "ws-1");
 }

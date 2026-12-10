@@ -47,7 +47,7 @@ hurld watch --rules rules.toml --follow
 
 In `--follow` mode, `--yeet-bin <PATH>` and `--deep-probe-script <PATH>` configure the Stage 2 deep probe.
 
-Routes in `rules.toml` support `actions = ["log"]`, `"notify"` (`notify-send`), and `"exec"` (pipes `hurld-alarm/v1` JSON to `exec_command` on stdin).
+Routes in `rules.toml` support `actions = ["log"]`, `"notify"` (`notify-send`), and `"exec"` (pipes `hurld-alarm/v1` JSON to `exec_command` on stdin). See [docs/rules-guide.md](docs/rules-guide.md) for why each default rule exists and how to write custom rules and routes.
 
 ### On-alarm deep probe
 
