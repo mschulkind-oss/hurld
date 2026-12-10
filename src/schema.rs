@@ -118,6 +118,8 @@ pub struct RuleConfig {
     pub metric: String,
     #[serde(default = "default_scope_kind")]
     pub scope: String,
+    #[serde(default)]
+    pub group_scope: Option<String>,
     pub threshold: f64,
     #[serde(default = "default_consecutive")]
     pub consecutive: usize,

@@ -106,8 +106,9 @@ impl WatchdogEngine {
             .unwrap_or_else(|| format!("cg:{cg_id}"))
     }
 
-    fn redact_scope(&mut self, raw_scope: &str, redact: bool) -> String {
-        if !redact || raw_scope == "host" || raw_scope == "all-jails" {
+    fn redact_scope(&mut self, raw_scope: &str, redact: bool, group_scope: Option<&str>) -> String {
+        if !redact || raw_scope == "host" || raw_scope == "group" || group_scope == Some(raw_scope)
+        {
             return raw_scope.to_string();
         }
         if let Some(bucket) = self.redacted_buckets.get(raw_scope) {
@@ -187,8 +188,9 @@ impl WatchdogEngine {
                 }
                 let val = metric_value(&agg, &rule.metric, interval_sec);
                 if val >= rule.threshold {
+                    let group_scope = rule.group_scope.as_deref().unwrap_or("group");
                     candidates.push((
-                        "all-jails".to_string(),
+                        group_scope.to_string(),
                         format!("group:{}", rule.id),
                         val,
                         AlarmDetails {
@@ -222,7 +224,11 @@ impl WatchdogEngine {
 
                 let route =
                     match_route(&self.routes, &raw_scope, &comm, rule.route_owner.as_deref());
-                let emitted_scope = self.redact_scope(&raw_scope, route.redact_cgroups);
+                let explicit_group_scope = (rule.scope == "comm_group")
+                    .then_some(rule.group_scope.as_deref())
+                    .flatten();
+                let emitted_scope =
+                    self.redact_scope(&raw_scope, route.redact_cgroups, explicit_group_scope);
 
                 fired.push(AlarmEvent {
                     schema: SCHEMA_ALARM.to_string(),

@@ -31,6 +31,7 @@ fn test_cfg() -> RulesConfig {
                 description: "Write lock storm".to_string(),
                 metric: "btrfs_wlock_per_s".to_string(),
                 scope: "per_comm".to_string(),
+                group_scope: None,
                 threshold: 10_000.0,
                 consecutive: 2,
                 severity: "major".to_string(),
@@ -43,6 +44,7 @@ fn test_cfg() -> RulesConfig {
                 description: "Aggregate container budget".to_string(),
                 metric: "btrfs_wlock_per_s".to_string(),
                 scope: "comm_group".to_string(),
+                group_scope: None,
                 threshold: 15_000.0,
                 consecutive: 2,
                 severity: "major".to_string(),
@@ -102,7 +104,7 @@ fn sustained_window_cooldown_and_redaction() {
             .unwrap()
             .contains("project-private")
     );
-    assert_eq!(by_id["container-budget"].scope, "all-jails");
+    assert_eq!(by_id["container-budget"].scope, "group");
 
     // 3rd sample within 600s cooldown -> suppressed
     assert!(
@@ -174,4 +176,75 @@ fn nix_daemon_dstate_stall_rule_loads_and_routes() {
     assert_eq!(nix_alarm.route, "nix");
     assert_eq!(nix_alarm.severity, "major");
     assert!(!nix_alarm.redacted);
+}
+
+#[test]
+fn comm_group_scope_default_and_custom() {
+    let toml_cfg = r#"
+[[rules]]
+id = "default-group"
+metric = "btrfs_wlock_per_s"
+scope = "comm_group"
+comms = ["worker"]
+threshold = 100.0
+consecutive = 1
+route_owner = "redacted"
+
+[[rules]]
+id = "custom-group"
+metric = "btrfs_wlock_per_s"
+scope = "comm_group"
+group_scope = "all-jails"
+comms = ["worker"]
+threshold = 100.0
+consecutive = 1
+route_owner = "redacted"
+
+[[rules]]
+id = "host-per-comm"
+metric = "btrfs_wlock_per_s"
+scope = "per_comm"
+threshold = 100.0
+consecutive = 1
+route_owner = "redacted"
+
+[[routes]]
+name = "redacted"
+redact_cgroups = true
+actions = ["log"]
+"#;
+    let td = TempDir::new().unwrap();
+    let cfg_path = td.path().join("rules.toml");
+    fs::write(&cfg_path, toml_cfg).unwrap();
+    let cfg = load_rules(&cfg_path).expect("rules.toml should parse");
+
+    let cg = HashMap::from([
+        ("0".to_string(), "host".to_string()),
+        ("1".to_string(), "yolo-private".to_string()),
+    ]);
+    let mut eng = WatchdogEngine::new(cfg, cg);
+    let hot = vec![
+        Hotspot {
+            cgroup_id: "0".to_string(),
+            comm: "worker".to_string(),
+            btrfs_wlock: 2_000,
+            ..Default::default()
+        },
+        Hotspot {
+            cgroup_id: "1".to_string(),
+            comm: "worker".to_string(),
+            btrfs_wlock: 2_000,
+            ..Default::default()
+        },
+    ];
+    let alarms = eng.process_record(&make_record("2026-12-10T04:00:00Z", hot));
+    let by_rule_and_scope: Vec<(&str, &str)> = alarms
+        .iter()
+        .map(|a| (a.rule_id.as_str(), a.scope.as_str()))
+        .collect();
+
+    assert!(by_rule_and_scope.contains(&("default-group", "group")));
+    assert!(by_rule_and_scope.contains(&("custom-group", "all-jails")));
+    assert!(by_rule_and_scope.contains(&("host-per-comm", "host")));
+    assert!(by_rule_and_scope.contains(&("host-per-comm", "ws-1")));
 }
