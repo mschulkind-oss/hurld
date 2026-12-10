@@ -2,7 +2,7 @@
 title: "Attach Stage 2 deep-probe hotspots to live alarms without stalling Stage 1"
 status: accepted
 stage: DECIDED
-next: "Build Stage 2 deep-probe wiring and hurld run/watch E2E integration tests"
+next: "Build hurld run/watch E2E integration tests for Stage 2 deep-probe wiring"
 tags: [design, watchdog, deep-probe, testing]
 vantage:
   status-chip: true
@@ -10,11 +10,11 @@ vantage:
 
 # Attach Stage 2 deep-probe hotspots to live alarms without stalling Stage 1
 
-**Status:** 2026-12-10. Nothing built. Evidence verified at `6a54b62`.
+**Status:** 2026-12-10. Stage 2 deep-probe wiring (D1–D5) built in `58e288b`; E2E integration tests (`tests/run_watch_e2e_test.rs`) remaining. Evidence verified at `58e288b`.
 
 > **In short.** When a live alarm fires on a rule with `deep_probe = true`, `hurld` runs one bounded, off-thread Stage 2 `yeet` stack-sampling pass and attaches the `hurld-deep-probe/v1` report to the single `hurld-alarm/v1` event before dispatching it, while Stage 1 log ingestion and rule evaluation continue unblocked.
 
-**Why it matters.** Stage 1 metrics identify which process class and cgroup crossed a threshold, and [yeet/deep_probe.js](../../yeet/deep_probe.js) already knows how to capture and symbolize 5-second CPU stacks, but nothing connects the two and neither `hurld run` nor `hurld watch --follow` has end-to-end process tests.
+**Why it matters.** Stage 1 metrics identify which process class and cgroup crossed a threshold, and [yeet/deep_probe.js](../../yeet/deep_probe.js) captures and symbolizes 5-second CPU stacks. Wiring Stage 2 into `hurld` attaches those stacks directly to live alarms, and while [tests/broken_pipe_test.rs](../../tests/broken_pipe_test.rs) spawns `hurld run` and `hurld watch --follow` for `BrokenPipe` exit handling, neither command yet has end-to-end tests covering metrics rotation, sustained-window alarm firing, Stage 2 probe attachment, redaction, and probe-failure fallback.
 
 **The shape.** A single-flight, timeout-bounded probe runner in the Rust daemon bridges `WatchdogEngine` alarm triggers to `yeet/deep_probe.js`, enriches `AlarmEvent` with optional `deep_probe` / `deep_probe_error` fields, and is exercised end-to-end by mock-collector binary tests.
 
@@ -41,14 +41,14 @@ Four principles govern every trade-off below:
 
 ## 2. What exists today
 
-The Stage 1 collector, watchdog engine, and Stage 2 sampler script are already built and unit-tested independently, but the bridge between them and binary-level E2E coverage are missing:
+The Stage 1 collector, Stage 2 sampler script, and Stage 2 on-alarm wiring in `hurld` are built and unit-tested (`58e288b`), while binary-level E2E coverage for the full Stage 2 pipeline remains to be added:
 
 - **Stage 2 script is ready:** [yeet/deep_probe.js](../../yeet/deep_probe.js) and [yeet/deep_probe_lib.js](../../yeet/deep_probe_lib.js) accept `--cgroup-path`, `--cgroup-id`, `--duration-ms` (default 5000), `--freq` (default 499), `--top` (default 10), and `--redact-cgroups`, and emit a single `hurld-deep-probe/v1` JSON object on stdout containing `target`, `total_samples`, `top_leaves`, and `top_stacks`.
 - **Installation already ships Stage 2 assets:** [Makefile](../../Makefile) installs `yeet/*.js` and `bin/deep_probe.bpf.o` under `~/.local/share/hurld/`.
-- **Watchdog schema lacks Stage 2 fields:** `RuleConfig` in [src/schema.rs](../../src/schema.rs) has no `deep_probe` toggle or probe defaults, and `AlarmEvent` has no `deep_probe` or `deep_probe_error` attachment fields.
-- **Raw target cgroup ID is discarded before dispatch:** In [src/watchdog.rs](../../src/watchdog.rs), `WatchdogEngine::process_record` maps `Hotspot.cgroup_id` to a display/redacted `scope` string and does not expose the raw `cgroup_id` needed to target a Stage 2 probe.
-- **Dispatch is synchronous on the reader loop:** Both `cmd_run` and `cmd_watch` in [src/main.rs](../../src/main.rs) call `dispatch_alarm` inline on the same loop that reads `yeet` stdout or tails `metrics.ndjson`.
-- **No E2E tests for `run` or `watch --follow`:** [tests/watchdog_test.rs](../../tests/watchdog_test.rs) and [tests/rotation_test.rs](../../tests/rotation_test.rs) test the engine, sink, tailer, and `hurld sink` CLI, but no test spawns `hurld run` or `hurld watch --follow`.
+- **Watchdog schema includes Stage 2 fields:** In [src/schema.rs](../../src/schema.rs), `DefaultsConfig` defines `deep_probe_duration_ms` (`5000`), `deep_probe_freq` (`499`), `deep_probe_top` (`10`), and `deep_probe_timeout_ms` (`15000`); `RuleConfig` defines `deep_probe: bool` (default `false`) and `deep_probe_duration_ms: Option<u64>`; and `AlarmEvent` defines optional `deep_probe: Option<serde_json::Value>` and `deep_probe_error: Option<String>` (both omitted when `None`).
+- **Trigger context preserves raw target cgroup IDs:** In [src/watchdog.rs](../../src/watchdog.rs), `WatchdogEngine::process_record_with_context` returns `Vec<TriggeredAlarm>`, where `TriggeredAlarm` carries `target_cgroup_id: Option<String>`, `deep_probe: bool`, and `deep_probe_duration_ms: Option<u64>` alongside `event: AlarmEvent` without exposing raw cgroup IDs in serialized alarm JSON.
+- **Live dispatch runs Stage 2 probes off-thread:** In [src/main.rs](../../src/main.rs), `cmd_run` and `cmd_watch --follow` construct `DeepProbeRunner` and call `dispatch_triggered_alarm_checked` ([src/watchdog.rs](../../src/watchdog.rs)), which enforces a single-flight `AtomicBool` guard, hard subprocess timeout, non-dropping `deep_probe_error` fallback, and two-sided redaction (`--redact-cgroups` plus `scrub_deep_probe_redaction`). One-shot `cmd_watch` (without `--follow`) calls `dispatch_alarm` inline and never spawns a live probe.
+- **Broken-pipe process tests exist, but Stage 2 E2E coverage is missing:** [tests/watchdog_test.rs](../../tests/watchdog_test.rs) and [tests/rotation_test.rs](../../tests/rotation_test.rs) unit-test the engine, `DeepProbeRunner`, redaction scrubbing, sink, tailer, and `hurld sink` CLI, and [tests/broken_pipe_test.rs](../../tests/broken_pipe_test.rs) spawns the compiled `hurld` binary (`CARGO_BIN_EXE_hurld`) for `hurld watch --follow` (`watch_follow_exits_cleanly_on_broken_pipe`) and `hurld run` with a mock `yeet` script (`run_exits_cleanly_on_broken_pipe`). No end-to-end process test yet verifies metrics rotation, sustained-window alarm firing, Stage 2 deep-probe attachment, redaction, and probe-failure fallback together.
 
 ## 3. Proposed design
 
@@ -155,17 +155,17 @@ Add Rust integration tests in `tests/` (e.g. `tests/run_watch_e2e_test.rs`) that
 
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
-| D1 | **Designer:** Run Stage 2 probes off-thread with a single-flight `AtomicBool` guard and a hard `deep_probe_timeout_ms` deadline (default 15 000 ms), delaying dispatch of only that alarm so one enriched `hurld-alarm/v1` is emitted without stalling Stage 1. | 2026-12-10 | [§3.3](#33-non-blocking-single-flight-execution-and-failure-handling) | No |
-| D2 | **Designer:** Never drop an alarm on Stage 2 failure, timeout, or single-flight skip; dispatch `hurld-alarm/v1` with `deep_probe: None` and a diagnostic `deep_probe_error` string. | 2026-12-10 | [§3.3](#33-non-blocking-single-flight-execution-and-failure-handling) | No |
-| D3 | **Designer:** Keep `deep_probe = false` as the rule default and attach validated `hurld-deep-probe/v1` JSON under optional `AlarmEvent.deep_probe` (omitted when `None`) for full backwards compatibility. | 2026-12-10 | [§3.1](#31-rule-and-defaults-configuration), [§3.4](#34-hurld-alarmv1-attachment-schema) | No |
-| D4 | **Designer:** Disable Stage 2 probing during historical one-shot `hurld watch` (without `--follow`); run it only in live `hurld run` and `hurld watch --follow`. | 2026-12-10 | [§3.3](#33-non-blocking-single-flight-execution-and-failure-handling) | No |
-| D5 | **Designer:** Enforce redaction on both sides — pass `--redact-cgroups` to `yeet/deep_probe.js` and scrub raw cgroup fields in Rust when `route.redact_cgroups` is true. | 2026-12-10 | [§3.2](#32-target-selection-and-redaction-boundary) | No |
+| D1 | **Designer:** Run Stage 2 probes off-thread with a single-flight `AtomicBool` guard and a hard `deep_probe_timeout_ms` deadline (default 15 000 ms), delaying dispatch of only that alarm so one enriched `hurld-alarm/v1` is emitted without stalling Stage 1. | 2026-12-10 | [§3.3](#33-non-blocking-single-flight-execution-and-failure-handling) | Yes (`58e288b`) |
+| D2 | **Designer:** Never drop an alarm on Stage 2 failure, timeout, or single-flight skip; dispatch `hurld-alarm/v1` with `deep_probe: None` and a diagnostic `deep_probe_error` string. | 2026-12-10 | [§3.3](#33-non-blocking-single-flight-execution-and-failure-handling) | Yes (`58e288b`) |
+| D3 | **Designer:** Keep `deep_probe = false` as the rule default and attach validated `hurld-deep-probe/v1` JSON under optional `AlarmEvent.deep_probe` (omitted when `None`) for full backwards compatibility. | 2026-12-10 | [§3.1](#31-rule-and-defaults-configuration), [§3.4](#34-hurld-alarmv1-attachment-schema) | Yes (`58e288b`) |
+| D4 | **Designer:** Disable Stage 2 probing during historical one-shot `hurld watch` (without `--follow`); run it only in live `hurld run` and `hurld watch --follow`. | 2026-12-10 | [§3.3](#33-non-blocking-single-flight-execution-and-failure-handling) | Yes (`58e288b`) |
+| D5 | **Designer:** Enforce redaction on both sides — pass `--redact-cgroups` to `yeet/deep_probe.js` and scrub raw cgroup fields in Rust when `route.redact_cgroups` is true. | 2026-12-10 | [§3.2](#32-target-selection-and-redaction-boundary) | Yes (`58e288b`) |
 
 ## 8. Build Items
 
 ### Add Stage 2 on-alarm deep probe wiring to hurld
 
-When a sustained-window alarm fires today, `hurld` records which process class and cgroup crossed the threshold, but operators still have to capture CPU stacks manually after the storm has already passed. Because the Stage 2 sampler script already exists and can capture a bounded 5-second cgroup profile, wiring it into the live runner and follower lets `hurld` attach function-level hotspots directly to the alarm event while keeping Stage 1 ingestion responsive and container redaction intact.
+Wiring the Stage 2 sampler script into `hurld run` and `hurld watch --follow` lets `hurld` attach function-level CPU hotspots directly to live `hurld-alarm/v1` events while keeping Stage 1 ingestion responsive and container redaction intact. This wiring (`DefaultsConfig` / `RuleConfig` / `AlarmEvent` fields, `TriggeredAlarm`, `DeepProbeRunner`, `dispatch_triggered_alarm_checked`, `scrub_deep_probe_redaction`, `default_deep_probe_script`, and unit tests in [tests/watchdog_test.rs](../../tests/watchdog_test.rs)) landed on trunk in `58e288b`.
 
 <!-- tillr: item id="item-m1-deep-probe-wiring" paths="src/,tests/" from="item-idea-13d6228b2e" prose="2" -->
 
@@ -186,7 +186,7 @@ When a sustained-window alarm fires today, `hurld` records which process class a
 
 ### Test hurld run and watch follow end-to-end
 
-Unit tests currently cover the watchdog engine, rotating sink, and log tailer in isolation, but no test spawns the compiled `hurld run` or `hurld watch --follow` subcommands as real processes. Adding binary-level integration tests backed by a mock `yeet` executable verifies the full pipeline — log rotation, sustained-window alarm firing, Stage 2 deep-probe invocation, redaction, and rotation-safe live tailing — inside unprivileged containers and CI without requiring kernel BTF or `yeetd`.
+Unit tests cover the watchdog engine, `DeepProbeRunner`, rotating sink, and log tailer in isolation, and [tests/broken_pipe_test.rs](../../tests/broken_pipe_test.rs) spawns `hurld run` and `hurld watch --follow` for `BrokenPipe` exit handling, but no end-to-end process test yet verifies the full Stage 2 pipeline — log rotation, sustained-window alarm firing, Stage 2 deep-probe invocation, redaction, probe-failure fallback, and rotation-safe live tailing — inside unprivileged containers and CI without requiring kernel BTF or `yeetd`.
 
 <!-- tillr: item id="item-m1-run-watch-e2e-tests" paths="tests/" blocked_by="item-m1-deep-probe-wiring" from="item-idea-13d6228b2e" prose="2" -->
 
