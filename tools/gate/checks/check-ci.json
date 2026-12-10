@@ -1,0 +1,10 @@
+{
+  "id": "check-ci",
+  "label": "just check-ci (cargo fmt, clippy, cargo test, node test)",
+  "command": ["just", "check-ci"],
+  "scope": "tree",
+  "tier": "fast",
+  "offer": false,
+  "budget_ms": 60000,
+  "reads": ["src/", "tests/", "yeet/", "Cargo.toml", "Cargo.lock", "Justfile"]
+}

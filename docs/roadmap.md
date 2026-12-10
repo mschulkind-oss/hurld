@@ -1,20 +1,22 @@
 # `hurld` Roadmap
 
-Living roadmap for `hurld` (eBPF host performance collector via `yeet` + Rust daemon).
+Living roadmap for `hurld` (eBPF host flight recorder via `yeet` + Rust watchdog & CLI).
 
-## M1 — In-Process Runner & On-Alarm Deep Probe
+## M1 — Flight-Recorder Stage 2 On-Alarm Deep Probe & `hurld run` E2E Tests
 
-- **Stage 2 deep-probe wiring:** Invoke `yeet/deep_probe.js` from `hurld run` / `hurld watch` when a triggered rule sets `deep_probe = true`, and attach the `hurld-deep-probe/v1` hotspot summary to `hurld-alarm/v1`.
+- **Two-tier flight recorder:** Always-on Stage 1 (`yeet` + `host_perf.bpf.o` → size-bounded rotating `metrics.ndjson`) records low-overhead host counters and `D`-state stalls, while Stage 2 (`yeet/deep_probe.js`) captures a bounded 5s cgroup-scoped `perf_event` CPU stack trace only when an alarm rule with `deep_probe = true` fires.
+- **On-alarm deep-probe wiring:** Invoke `yeet/deep_probe.js` from `hurld run` / `hurld watch` when a triggered rule sets `deep_probe = true`, and attach the `hurld-deep-probe/v1` hotspot summary to `hurld-alarm/v1`.
 - **End-to-end integration tests:** Add Rust integration tests for `hurld run` (with a mock collector script emitting `hurld/v1` NDJSON) and `hurld watch --follow` across log rotation.
 
-## M2 — Goldfish CLI & Diagnostics
+## M2 — Latest Goldfish (`0.2.0-dev`) Level 2/3 + `--good-citizen` CLI & `hurld doctor`
 
-- **`hurld doctor` subcommand:** Verify Linux BTF (`/sys/kernel/btf/vmlinux`), `clang`, `bpftool`, `yeet` / `yeetd` availability, `rules.toml` schema/threshold validity, and state directory writability.
-- **Machine-readable summary:** Add `--json` output to `hurld summary` for downstream scripts and dashboards.
-- **Goldfish level-1 compliance:** Add `goldfish` CLI verification probes and ensure `--help` and error messages are self-teaching.
+- **Curated discovery & schema:** Curated front-door `--help` with runnable examples, plus `hurld docs [--output json | --reference]` and `__schema` so humans and agents can inspect the full command tree in one call.
+- **`hurld doctor` subcommand:** Zero-side-effect health check verifying Linux BTF (`/sys/kernel/btf/vmlinux`), `clang`, `bpftool`, `yeet` / `yeetd`, `rules.toml` validity, and state directory writability (`--json` + structured exit codes).
+- **Machine-readable summary:** Add `--json` output to `hurld summary`.
+- **Mechanical anti-rot:** Add `goldfish.json` probes and verify with `goldfish check ./target/release/hurld --level 3 --probes goldfish.json --good-citizen`.
 
 ## M3 — Daemon Lifecycle & Operational Hardening
 
-- **Graceful shutdown:** Handle `SIGTERM` and `SIGINT` in `hurld run`, forwarding termination to the child `yeet` process and flushing `RotatingSink` before exiting.
-- **Live rules reload:** Support `SIGHUP` in `hurld run` and `hurld watch --follow` to reload `rules.toml` without dropping state.
+- **Graceful shutdown:** Handle `SIGTERM` and `SIGINT` in `hurld run`, forwarding termination to the child `yeet` process group and flushing `RotatingSink` before exiting.
+- **Live rules reload:** Support `SIGHUP` in `hurld run` and `hurld watch --follow` to reload `rules.toml` without dropping sustained-window state.
 - **Cgroup refresh backoff:** Avoid redundant `podman ps` + `/sys/fs/cgroup` walks when no new unknown `cgroup_id`s appear.
