@@ -1,0 +1,7 @@
+[intake]
+dir = "docs/ideas"
+paths = ["docs/design/", "docs/roadmap.md"]
+
+[sync]
+roadmaps = ["docs/roadmap.md"]
+design_dirs = ["docs/design/"]
