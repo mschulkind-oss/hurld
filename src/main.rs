@@ -1,10 +1,12 @@
 use std::env;
-use std::io::{self, BufRead, BufReader, IsTerminal, Write};
-use std::path::PathBuf;
-use std::process::{Command, ExitCode, Stdio};
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -15,6 +17,9 @@ use hurld::cgroup::{
 };
 use hurld::cli_docs::{build_docs_json, build_schema_v1, format_docs_index, format_docs_reference};
 use hurld::schema::PerfRecord;
+use hurld::signal::{
+    DEFAULT_SHUTDOWN_GRACE_MS, SignalEvent, SignalPipe, poll_fds, send_pgid_signal, set_nonblocking,
+};
 use hurld::sink::{DEFAULT_MAX_BYTES, RotatingSink};
 use hurld::summary::{SummaryMode, build_summary_report, format_summary_table, load_records};
 use hurld::tailer::LogTailer;
@@ -228,6 +233,17 @@ fn cmd_schema() -> CmdResult {
     Ok(())
 }
 
+fn poll_watch_shutdown(sig_pipe: &SignalPipe) -> Option<&'static str> {
+    for ev in sig_pipe.drain_events() {
+        match ev {
+            SignalEvent::Term => return Some("SIGTERM"),
+            SignalEvent::Int => return Some("SIGINT"),
+            SignalEvent::Hup => {}
+        }
+    }
+    None
+}
+
 fn cmd_watch(
     input: Option<PathBuf>,
     rules: Option<PathBuf>,
@@ -245,6 +261,12 @@ fn cmd_watch(
     } else {
         expand_tilde(&cfg.defaults.alarms_log)
     };
+    let sig_pipe = if follow {
+        Some(SignalPipe::new().map_err(|e| format!("failed to install signal handler: {e}"))?)
+    } else {
+        None
+    };
+
     let dp_script = deep_probe_script.unwrap_or_else(default_deep_probe_script);
     let runner = DeepProbeRunner::new(yeet_bin, dp_script, cfg.defaults.clone());
     let mut engine = WatchdogEngine::new(cfg, build_cgroup_map());
@@ -267,8 +289,14 @@ fn cmd_watch(
         return Ok(());
     }
 
+    let sig_pipe = sig_pipe.expect("signal pipe initialized for follow mode");
+
     while !input_path.exists() {
-        thread::sleep(Duration::from_secs(1));
+        if let Some(sig_name) = poll_watch_shutdown(&sig_pipe) {
+            eprintln!("hurld: received {sig_name}, stopping watch");
+            return Ok(());
+        }
+        let _ = poll_fds(&[sig_pipe.read_fd()], 1_000).map_err(|e| format!("poll error: {e}"))?;
     }
 
     let out_lock = Arc::new(Mutex::new(()));
@@ -277,6 +305,13 @@ fn cmd_watch(
     let mut tailer = LogTailer::new(&input_path, true);
     let mut last_cg_refresh = Instant::now();
     loop {
+        if let Some(sig_name) = poll_watch_shutdown(&sig_pipe) {
+            eprintln!("hurld: received {sig_name}, stopping watch");
+            if let Some(h) = active_probe.take() {
+                let _ = h.join();
+            }
+            return Ok(());
+        }
         if broken_pipe.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -311,13 +346,98 @@ fn cmd_watch(
                 }
             }
             Ok(None) => {
-                thread::sleep(Duration::from_millis(500));
+                let _ =
+                    poll_fds(&[sig_pipe.read_fd()], 500).map_err(|e| format!("poll error: {e}"))?;
+                if let Some(sig_name) = poll_watch_shutdown(&sig_pipe) {
+                    eprintln!("hurld: received {sig_name}, stopping watch");
+                    if let Some(h) = active_probe.take() {
+                        let _ = h.join();
+                    }
+                    return Ok(());
+                }
                 if last_cg_refresh.elapsed() > Duration::from_secs(60) {
                     engine.set_cg_map(build_cgroup_map());
                     last_cg_refresh = Instant::now();
                 }
             }
             Err(e) => return Err(format!("tail error: {e}")),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_yeet_line(
+    line: &[u8],
+    sink: &mut RotatingSink,
+    engine: &mut WatchdogEngine,
+    runner: &DeepProbeRunner,
+    alarms_log: &Path,
+    out_lock: &Arc<Mutex<()>>,
+    broken_pipe: &Arc<AtomicBool>,
+    active_probe: &mut Option<JoinHandle<()>>,
+    last_cg_refresh: &mut Instant,
+) -> Result<(), String> {
+    sink.write_line(line)
+        .map_err(|e| format!("sink write error: {e}"))?;
+
+    if last_cg_refresh.elapsed() > Duration::from_secs(60) {
+        engine.set_cg_map(build_cgroup_map());
+        *last_cg_refresh = Instant::now();
+    }
+
+    if let Ok(text) = std::str::from_utf8(line) {
+        let trimmed = text.trim();
+        if trimmed.starts_with('{')
+            && let Ok(rec) = serde_json::from_str::<PerfRecord>(trimmed)
+        {
+            for triggered in engine.process_record_with_context(&rec) {
+                if active_probe.as_ref().is_some_and(|h| h.is_finished())
+                    && let Some(h) = active_probe.take()
+                {
+                    let _ = h.join();
+                }
+                if let Some(h) = dispatch_triggered_alarm_checked(
+                    triggered,
+                    Some(runner),
+                    alarms_log,
+                    out_lock,
+                    true,
+                    broken_pipe,
+                ) {
+                    *active_probe = Some(h);
+                }
+                if broken_pipe.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reap_child_with_grace(
+    child: &mut Child,
+    child_pgid: i32,
+    shutdown_deadline: Option<Instant>,
+    escalated_sigkill: &mut bool,
+) {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                if !*escalated_sigkill && shutdown_deadline.is_some_and(|d| Instant::now() >= d) {
+                    eprintln!(
+                        "hurld: shutdown grace period ({DEFAULT_SHUTDOWN_GRACE_MS}ms) expired; sending SIGKILL to process group {child_pgid}"
+                    );
+                    send_pgid_signal(child_pgid, libc::SIGKILL);
+                    *escalated_sigkill = true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.wait();
+                return;
+            }
         }
     }
 }
@@ -348,6 +468,8 @@ fn cmd_run(
     } else {
         expand_tilde(&cfg.defaults.alarms_log)
     };
+    let sig_pipe =
+        SignalPipe::new().map_err(|e| format!("failed to install signal handler: {e}"))?;
     let runner = DeepProbeRunner::new(yeet_bin.clone(), dp_script, cfg.defaults.clone());
     let mut engine = WatchdogEngine::new(cfg, build_cgroup_map());
     let mut sink = RotatingSink::new(&output_path, max_bytes)
@@ -363,74 +485,178 @@ fn cmd_run(
             &top.to_string(),
         ])
         .stdout(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", yeet_bin.display()))?;
+    let child_pgid = child.id() as i32;
 
-    let stdout = child
+    let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| "failed to capture yeet stdout".to_string())?;
-    let mut reader = BufReader::new(stdout);
-    let mut buf = Vec::new();
+    let stdout_fd = stdout.as_raw_fd();
+    set_nonblocking(stdout_fd)
+        .map_err(|e| format!("failed to set yeet stdout non-blocking: {e}"))?;
+
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
     let mut last_cg_refresh = Instant::now();
     let out_lock = Arc::new(Mutex::new(()));
     let broken_pipe = Arc::new(AtomicBool::new(false));
     let mut active_probe: Option<JoinHandle<()>> = None;
 
-    loop {
+    let mut shutdown_requested = false;
+    let mut shutdown_deadline: Option<Instant> = None;
+    let mut escalated_sigkill = false;
+    let mut eof_reached = false;
+
+    while !eof_reached {
         if broken_pipe.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
+            send_pgid_signal(child_pgid, libc::SIGTERM);
+            reap_child_with_grace(
+                &mut child,
+                child_pgid,
+                Some(Instant::now() + Duration::from_millis(DEFAULT_SHUTDOWN_GRACE_MS)),
+                &mut escalated_sigkill,
+            );
+            if let Err(e) = sink.flush() {
+                eprintln!("hurld: sink flush error: {e}");
+            }
+            if let Some(h) = active_probe.take() {
+                let _ = h.join();
+            }
             return Ok(());
         }
-        buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut buf)
-            .map_err(|e| format!("read error from yeet: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        sink.write_line(&buf)
-            .map_err(|e| format!("sink write error: {e}"))?;
 
-        if last_cg_refresh.elapsed() > Duration::from_secs(60) {
-            engine.set_cg_map(build_cgroup_map());
-            last_cg_refresh = Instant::now();
+        let timeout_ms = match shutdown_deadline {
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    if !escalated_sigkill {
+                        eprintln!(
+                            "hurld: shutdown grace period ({DEFAULT_SHUTDOWN_GRACE_MS}ms) expired; sending SIGKILL to process group {child_pgid}"
+                        );
+                        send_pgid_signal(child_pgid, libc::SIGKILL);
+                        escalated_sigkill = true;
+                    }
+                    50
+                } else {
+                    let rem = deadline.duration_since(now).as_millis();
+                    rem.clamp(1, i32::MAX as u128) as i32
+                }
+            }
+            None => -1,
+        };
+
+        let ready = poll_fds(&[stdout_fd, sig_pipe.read_fd()], timeout_ms)
+            .map_err(|e| format!("poll error: {e}"))?;
+
+        for ev in sig_pipe.drain_events() {
+            match ev {
+                SignalEvent::Term | SignalEvent::Int => {
+                    let sig_name = if ev == SignalEvent::Term {
+                        "SIGTERM"
+                    } else {
+                        "SIGINT"
+                    };
+                    if !shutdown_requested {
+                        shutdown_requested = true;
+                        eprintln!(
+                            "hurld: received {sig_name}, shutting down child process group {child_pgid}"
+                        );
+                        send_pgid_signal(child_pgid, libc::SIGTERM);
+                        shutdown_deadline =
+                            Some(Instant::now() + Duration::from_millis(DEFAULT_SHUTDOWN_GRACE_MS));
+                    } else if !escalated_sigkill {
+                        eprintln!(
+                            "hurld: received second shutdown signal ({sig_name}); sending SIGKILL to process group {child_pgid}"
+                        );
+                        send_pgid_signal(child_pgid, libc::SIGKILL);
+                        escalated_sigkill = true;
+                    }
+                }
+                SignalEvent::Hup => {}
+            }
         }
 
-        if let Ok(text) = std::str::from_utf8(&buf) {
-            let trimmed = text.trim();
-            if trimmed.starts_with('{')
-                && let Ok(rec) = serde_json::from_str::<PerfRecord>(trimmed)
-            {
-                for triggered in engine.process_record_with_context(&rec) {
-                    if active_probe.as_ref().is_some_and(|h| h.is_finished())
-                        && let Some(h) = active_probe.take()
-                    {
-                        let _ = h.join();
+        if !escalated_sigkill && shutdown_deadline.is_some_and(|d| Instant::now() >= d) {
+            eprintln!(
+                "hurld: shutdown grace period ({DEFAULT_SHUTDOWN_GRACE_MS}ms) expired; sending SIGKILL to process group {child_pgid}"
+            );
+            send_pgid_signal(child_pgid, libc::SIGKILL);
+            escalated_sigkill = true;
+        }
+
+        if ready[0] {
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => {
+                        eof_reached = true;
+                        break;
                     }
-                    if let Some(h) = dispatch_triggered_alarm_checked(
-                        triggered,
-                        Some(&runner),
-                        &alarms_log,
-                        &out_lock,
-                        true,
-                        &broken_pipe,
-                    ) {
-                        active_probe = Some(h);
+                    Ok(n) => {
+                        line_buf.extend_from_slice(&chunk[..n]);
+                        while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                            let line: Vec<u8> = line_buf.drain(..=pos).collect();
+                            process_yeet_line(
+                                &line,
+                                &mut sink,
+                                &mut engine,
+                                &runner,
+                                &alarms_log,
+                                &out_lock,
+                                &broken_pipe,
+                                &mut active_probe,
+                                &mut last_cg_refresh,
+                            )?;
+                            if broken_pipe.load(Ordering::SeqCst) {
+                                break;
+                            }
+                        }
+                        if broken_pipe.load(Ordering::SeqCst) {
+                            break;
+                        }
                     }
-                    if broken_pipe.load(Ordering::SeqCst) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Ok(());
-                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("read error from yeet: {e}")),
                 }
             }
         }
     }
 
+    if !line_buf.is_empty() {
+        if !line_buf.ends_with(b"\n") {
+            line_buf.push(b'\n');
+        }
+        process_yeet_line(
+            &line_buf,
+            &mut sink,
+            &mut engine,
+            &runner,
+            &alarms_log,
+            &out_lock,
+            &broken_pipe,
+            &mut active_probe,
+            &mut last_cg_refresh,
+        )?;
+    }
+
+    if let Err(e) = sink.flush() {
+        eprintln!("hurld: sink flush error: {e}");
+    }
     if let Some(h) = active_probe.take() {
         let _ = h.join();
+    }
+
+    if shutdown_requested {
+        reap_child_with_grace(
+            &mut child,
+            child_pgid,
+            shutdown_deadline,
+            &mut escalated_sigkill,
+        );
+        return Ok(());
     }
 
     let status = child
