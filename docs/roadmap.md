@@ -13,6 +13,7 @@ Living roadmap for `hurld` (eBPF host flight recorder via `yeet` + Rust watchdog
 - **`hurld doctor` subcommand:** Zero-side-effect health check verifying Linux BTF (`/sys/kernel/btf/vmlinux`), `clang`, `bpftool`, `yeet` / `yeetd`, `rules.toml` validity, and state directory writability (`--json` + structured exit codes).
 - **Machine-readable summary:** Add `--json` output to `hurld summary`.
 - **Mechanical anti-rot:** Add `goldfish.json` probes and verify with `goldfish check ./target/release/hurld --level 3 --probes goldfish.json --good-citizen`.
+- [Upgrade hurld CLI to Goldfish Level 3 and add zero-side-effect hurld doctor](design/goldfish-cli-and-doctor.md) — adds curated front-door `--help` with examples, live-generated `hurld docs` and `__schema` discovery, typed `hurld summary --json`, zero-side-effect `hurld doctor` capability checks, and read-only `hurld explain` preflight verified by `goldfish.json`.
 
 ## M3 — Daemon Lifecycle & Operational Hardening
 

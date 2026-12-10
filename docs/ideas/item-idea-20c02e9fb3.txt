@@ -1,0 +1,1 @@
+M2: Latest Goldfish (0.2.0-dev) Level 2/3 + --good-citizen CLI & hurld doctor — curated front-door --help with examples, hurld docs [--output json | --reference] and __schema, zero-side-effect hurld doctor checking BTF/clang/bpftool/yeet/rules.toml/state dir, --json on summary and doctor, and goldfish.json verification
