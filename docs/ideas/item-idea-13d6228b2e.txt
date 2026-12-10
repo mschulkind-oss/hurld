@@ -1,0 +1,1 @@
+M1: Flight-recorder Stage 2 on-alarm deep probe & hurld run E2E tests — invoke yeet/deep_probe.js when a triggered rule sets deep_probe = true, attach hurld-deep-probe/v1 hotspots to hurld-alarm/v1, and add integration tests for hurld run and hurld watch --follow

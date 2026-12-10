@@ -5,8 +5,7 @@ Living roadmap for `hurld` (eBPF host flight recorder via `yeet` + Rust watchdog
 ## M1 — Flight-Recorder Stage 2 On-Alarm Deep Probe & `hurld run` E2E Tests
 
 - **Two-tier flight recorder:** Always-on Stage 1 (`yeet` + `host_perf.bpf.o` → size-bounded rotating `metrics.ndjson`) records low-overhead host counters and `D`-state stalls, while Stage 2 (`yeet/deep_probe.js`) captures a bounded 5s cgroup-scoped `perf_event` CPU stack trace only when an alarm rule with `deep_probe = true` fires.
-- **On-alarm deep-probe wiring:** Invoke `yeet/deep_probe.js` from `hurld run` / `hurld watch` when a triggered rule sets `deep_probe = true`, and attach the `hurld-deep-probe/v1` hotspot summary to `hurld-alarm/v1`.
-- **End-to-end integration tests:** Add Rust integration tests for `hurld run` (with a mock collector script emitting `hurld/v1` NDJSON) and `hurld watch --follow` across log rotation.
+- [Attach Stage 2 deep-probe hotspots to live alarms and add runner E2E tests](design/on-alarm-deep-probe.md) — wires `yeet/deep_probe.js` into `hurld run` and `hurld watch --follow` when a rule sets `deep_probe = true`, attaches `hurld-deep-probe/v1` hotspots to `hurld-alarm/v1`, and adds end-to-end Rust integration tests for `hurld run` (with a mock collector script) and `hurld watch --follow` across log rotation.
 
 ## M2 — Latest Goldfish (`0.2.0-dev`) Level 2/3 + `--good-citizen` CLI & `hurld doctor`
 
