@@ -1,4 +1,4 @@
 [tools]
 just = "latest"
 node = "24"
-rust = "latest"
+rust = { version = "latest", components = "rustfmt,clippy" }
