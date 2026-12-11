@@ -214,6 +214,23 @@ fn unexpected_yeet_exit_flushes_and_returns_one() {
     assert!(fs::read_to_string(&metrics).unwrap().contains("hurld/v1"));
 }
 
+fn wait_for_sigterm_handler(pid: u32, timeout: Duration) {
+    let status_path = format!("/proc/{pid}/status");
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(status) = fs::read_to_string(&status_path)
+            && let Some(line) = status.lines().find(|l| l.starts_with("SigCgt:"))
+            && let Some(hex) = line.split_whitespace().nth(1)
+            && let Ok(mask) = u64::from_str_radix(hex, 16)
+            && (mask & (1 << 14)) != 0
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for pid {pid} to install SIGTERM handler");
+}
+
 #[test]
 fn watch_follow_exits_cleanly_on_sigterm_while_waiting_and_tailing() {
     let td = TempDir::new().unwrap();
@@ -229,7 +246,7 @@ fn watch_follow_exits_cleanly_on_sigterm_while_waiting_and_tailing() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    thread::sleep(Duration::from_millis(150));
+    wait_for_sigterm_handler(waiting_child.id(), Duration::from_secs(2));
     send_signal(waiting_child.id(), "-TERM");
     assert_eq!(
         wait_exit(&mut waiting_child, Duration::from_secs(2)).code(),
@@ -272,7 +289,8 @@ fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) -> Strin
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(content) = fs::read_to_string(path)
-            && content.contains(needle)
+            && let Some(idx) = content.find(needle)
+            && content[idx + needle.len()..].contains('\n')
         {
             return content;
         }
