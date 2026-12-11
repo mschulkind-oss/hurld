@@ -271,4 +271,4 @@ Both the live runner and the log follower currently spawn `podman ps` and walk t
    > 
 
    **Answer:**
-   > _(empty — fill in when decided)_
+   > Option 2: Already applied in `9c24912` (`docs/design/daemon-lifecycle-hardening.md` added to `paths` on `item-m3-cgroup-refresh-backoff` so the build seat updates Status, §2, and Decision Ledger row D5 in the same candidate commit). Upstream `tillr` bug filed as `TILLR-97-post-gate-audit-stale-built-status-deadlock`.
