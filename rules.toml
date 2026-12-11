@@ -148,7 +148,15 @@ severity = "major"
 
 # ------------------------------------------------------------------ Routes
 # Add workload-specific [[routes]] above "default" (first matching route
-# wins). See docs/rules-guide.md for container redaction and exec paging.
+# wins). See docs/rules-guide.md for container redaction and exec paging,
+# and docs/recipes/exec-agent-routing.md for a standalone exec bridge recipe.
+#
+# Example exec route (place above "default" to enable):
+# [[routes]]
+# name = "agent-alerts"
+# redact_cgroups = true
+# actions = ["log", "exec"]
+# exec_command = ["timeout", "5", "/usr/local/bin/hurld-agent-bridge"]
 
 [[routes]]
 name = "default"

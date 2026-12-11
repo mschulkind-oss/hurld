@@ -47,11 +47,11 @@ hurld watch --rules rules.toml --follow
 
 In `--follow` mode, `--yeet-bin <PATH>` and `--deep-probe-script <PATH>` configure the Stage 2 deep probe.
 
-Routes in `rules.toml` support `actions = ["log"]`, `"notify"` (`notify-send`), and `"exec"` (pipes `hurld-alarm/v1` JSON to `exec_command` on stdin). See [docs/rules-guide.md](docs/rules-guide.md) for why each default rule exists and how to write custom rules and routes.
+Routes in [`rules.toml`](./rules.toml) support `actions = ["log"]`, `"notify"` (`notify-send`), and `"exec"` (pipes `hurld-alarm/v1` JSON to `exec_command` on stdin). See [docs/rules-guide.md](docs/rules-guide.md) for why each default rule exists and how to write custom rules and routes, and [docs/recipes/exec-agent-routing.md](docs/recipes/exec-agent-routing.md) for a standalone `exec` agent-alert routing recipe.
 
 ### On-alarm deep probe
 
-Rules in `rules.toml` can opt into Stage 2 stack sampling with `deep_probe = true` (and optional `deep_probe_duration_ms`). During live `hurld run` and `hurld watch --follow`, `hurld` runs one bounded off-thread probe and attaches the `hurld-deep-probe/v1` report to `hurld-alarm/v1` (or records `deep_probe_error` on failure/skip).
+Rules in [`rules.toml`](./rules.toml) can opt into Stage 2 stack sampling with `deep_probe = true` (and optional `deep_probe_duration_ms`). During live `hurld run` and `hurld watch --follow`, `hurld` runs one bounded off-thread probe and attaches the `hurld-deep-probe/v1` report to `hurld-alarm/v1` (or records `deep_probe_error` on failure/skip).
 
 Capture a bounded 5-second cgroup-scoped `perf_event` CPU stack sample and symbolize top hotspots:
 

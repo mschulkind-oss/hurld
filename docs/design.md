@@ -30,4 +30,4 @@ A host-wide, eBPF-backed performance monitor and alarm watchdog: continuously mo
    - The collector and watchdog run on the host; containers never see host state or other containers.
    - Routes with `redact_cgroups = true` replace container names with opaque `ws-1`/`ws-2` buckets before emitting to handlers.
 4. **Generic event hooks for standalone reuse:**
-   - Any external consumer (Slack, Prometheus Alertmanager, local script) attaches via `actions = ["exec"]` with `exec_command = [...]` (receives `hurld-alarm/v1` JSON on stdin) or built-in `notify` / `log` handlers.
+   - Any external consumer (Slack, Prometheus Alertmanager, local script) attaches via `actions = ["exec"]` with `exec_command = [...]` (receives `hurld-alarm/v1` JSON on stdin) or built-in `notify` / `log` handlers. See [docs/recipes/exec-agent-routing.md](recipes/exec-agent-routing.md) for the stdin schema, `timeout`-wrapped `exec_command` pattern, and a standalone bridge script.
