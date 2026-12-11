@@ -238,7 +238,7 @@ Anyone picking up `hurld` in a fresh terminal or coding-agent session currently 
 
 Diagnosing why `hurld` cannot start or build on a host currently requires checking kernel BTF, `yeet`, `rules.toml`, state directory permissions, and build tools by hand. Adding a read-only `hurld doctor` subcommand gives humans and agents a single fast check that reports required versus optional capabilities in table or JSON form without creating any files or directories.
 
-<!-- tillr: item id="item-m2-doctor-subcommand" paths="src/,Cargo.toml,Cargo.lock,tests/" blocked_by="item-m2-curated-help-docs-schema" from="item-idea-20c02e9fb3" prose="2" -->
+<!-- tillr: item id="item-m2-doctor-subcommand" paths="src/,Cargo.toml,Cargo.lock,tests/,docs/design/goldfish-cli-and-doctor.md" blocked_by="item-m2-curated-help-docs-schema" from="item-idea-20c02e9fb3" prose="2" -->
 
 - **Outcomes:**
   - Check required host prerequisites (`btf`, `yeet`, `rules`, `state_dir`) and optional capabilities (`yeetd`, `clang`, `bpftool`) without creating files, creating directories, or spawning `yeet`.
@@ -258,7 +258,7 @@ Diagnosing why `hurld` cannot start or build on a host currently requires checki
 
 Goldfish Level 3 conformance verifies that a CLI can explain whether an operation is allowed or blocked using a strict machine-readable `DecisionEnvelope` before running it, and gates regressions mechanically with a `goldfish.json` probe manifest. Adding a read-only `hurld explain` verb and wiring `goldfish.json` into the repository keeps `hurld`'s CLI ergonomics verified automatically without breaking container or CI runs.
 
-<!-- tillr: item id="item-m2-explain-and-goldfish-probes" paths="src/,goldfish.json,Justfile,README.md,tests/" blocked_by="item-m2-doctor-subcommand" from="item-idea-20c02e9fb3" prose="2" -->
+<!-- tillr: item id="item-m2-explain-and-goldfish-probes" paths="src/,goldfish.json,Justfile,README.md,tests/,docs/design/goldfish-cli-and-doctor.md" blocked_by="item-m2-doctor-subcommand" from="item-idea-20c02e9fb3" prose="2" -->
 
 - **Outcomes:**
   - Add read-only `hurld explain [--json] -- <command...>` emitting a strict Goldfish `DecisionEnvelope` (`schema_version: 1`) with `allow` (exit `0`) or `blocked` (exit `4`) and concrete runnable next commands.

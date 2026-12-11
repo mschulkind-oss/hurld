@@ -178,7 +178,7 @@ Create a dedicated, standalone recipe at `docs/recipes/exec-agent-routing.md` an
 
 A runaway build, container image layer, or log loop can fill a host filesystem completely without triggering any VFS-rate or D-state stall rule. Sampling configured mountpoints on each telemetry tick and evaluating both low free-space percentage and sustained GiB-per-minute growth rate inside the watchdog lets operators catch disk exhaustion early while keeping offline replay deterministic.
 
-<!-- tillr: item id="item-m4-disk-headroom-alerting" paths="src/,rules.toml,Cargo.toml,Cargo.lock,tests/" from="item-idea-9a276f3881" prose="2" -->
+<!-- tillr: item id="item-m4-disk-headroom-alerting" paths="src/,rules.toml,Cargo.toml,Cargo.lock,tests/,docs/design/disk-cpu-churn-and-exec-routing.md" from="item-idea-9a276f3881" prose="2" -->
 
 - **Outcomes:**
   - Sample configured mountpoints via `statvfs` during live collection and record their headroom metrics inside each telemetry record before writing to the rotating log.
@@ -199,7 +199,7 @@ A runaway build, container image layer, or log loop can fill a host filesystem c
 
 Processes can saturate multiple CPU cores or thrash the scheduler with tens of thousands of context switches per second while doing almost no filesystem I/O, leaving them invisible to the current VFS and D-state rules. Reusing the existing `sched_switch` eBPF tracepoint to record on-CPU microseconds and context switches per cgroup and process name surfaces CPU churn in both sustained-window alarms and CLI summaries without adding ring-buffer traffic.
 
-<!-- tillr: item id="item-m4-cpu-churn-tracking" paths="bpf/,yeet/,src/,rules.toml,tests/" from="item-idea-9a276f3881" prose="2" -->
+<!-- tillr: item id="item-m4-cpu-churn-tracking" paths="bpf/,yeet/,src/,rules.toml,tests/,docs/design/disk-cpu-churn-and-exec-routing.md" from="item-idea-9a276f3881" prose="2" -->
 
 - **Outcomes:**
   - Accumulate on-CPU microseconds and context-switch counts per cgroup and process name inside the existing scheduler tracepoint and expose them in every telemetry interval.
@@ -263,7 +263,7 @@ Processes can saturate multiple CPU cores or thrash the scheduler with tens of t
    > 
 
    **Answer:**
-   > _(empty — fill in when decided)_
+   > Option 2: Added `docs/design/disk-cpu-churn-and-exec-routing.md` to `paths` for `item-m4-cpu-churn-tracking` and `item-m4-disk-headroom-alerting` so the build seat reconciles Status, §2, and Decision Ledger rows in the same candidate commit as the implementation. Upstream `tillr` bug filed as `TILLR-97-post-gate-audit-stale-built-status-deadlock`.
 
 ### Add documented exec agent-alert routing recipe for hurld alarms
 

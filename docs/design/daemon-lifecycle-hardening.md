@@ -207,7 +207,7 @@ Tuning an alarm threshold or enabling a route action currently forces an operato
 
 Both the live runner and the log follower currently spawn `podman ps` and walk the entire cgroup filesystem every 60 seconds even when every observed process already maps to a known cgroup, adding avoidable process-spawn and filesystem noise to the host being monitored. Introducing an explicit refresh backoff policy slows steady-state refreshes down to once every 30 minutes while reacting within seconds when a genuinely new unknown cgroup appears.
 
-<!-- tillr: item id="item-m3-cgroup-refresh-backoff" paths="src/,tests/" from="item-idea-73cb500fcf" prose="2" -->
+<!-- tillr: item id="item-m3-cgroup-refresh-backoff" paths="src/,tests/,docs/design/daemon-lifecycle-hardening.md" from="item-idea-73cb500fcf" prose="2" -->
 
 - **Outcomes:**
   - Back off periodic cgroup map refreshes exponentially from 60 seconds up to 30 minutes when all observed cgroup IDs are already known.
