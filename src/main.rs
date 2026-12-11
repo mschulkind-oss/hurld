@@ -16,6 +16,7 @@ use hurld::cgroup::{
     default_rules_path, default_yeet_script, expand_tilde,
 };
 use hurld::cli_docs::{build_docs_json, build_schema_v1, format_docs_index, format_docs_reference};
+use hurld::doctor::{DoctorOptions, format_doctor_table, run_doctor};
 use hurld::schema::PerfRecord;
 use hurld::signal::{
     DEFAULT_SHUTDOWN_GRACE_MS, SignalEvent, SignalPipe, poll_fds, send_pgid_signal, set_nonblocking,
@@ -29,6 +30,7 @@ use hurld::watchdog::{
 
 const ROOT_AFTER_HELP: &str = "\
 Examples:
+  hurld doctor
   hurld run --rules rules.toml
   hurld summary --window-min 10 --json
   hurld watch --rules rules.toml --window-min 10
@@ -97,6 +99,19 @@ enum Commands {
         json: bool,
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         output: OutputFormat,
+    },
+    /// Check host prerequisites and configuration without side effects
+    Doctor {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        #[arg(long, default_value = "yeet")]
+        yeet_bin: PathBuf,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
     /// Size-bounded rotating NDJSON log sink reading from stdin
     Sink {
@@ -231,6 +246,29 @@ fn cmd_schema() -> CmdResult {
         .map_err(|e| (1, format!("failed to serialize schema: {e}")))?;
     write_stdout_line(&out).map_err(|e| (1, e))?;
     Ok(())
+}
+
+fn cmd_doctor(
+    as_json: bool,
+    rules: Option<PathBuf>,
+    yeet_bin: PathBuf,
+    state_dir: Option<PathBuf>,
+) -> Result<ExitCode, (u8, String)> {
+    let report = run_doctor(&DoctorOptions {
+        rules,
+        yeet_bin,
+        state_dir,
+    });
+    let out = if as_json {
+        serde_json::to_string(&report)
+            .map_err(|e| (1, format!("failed to serialize doctor report: {e}")))?
+    } else {
+        format_doctor_table(&report)
+    };
+    if write_stdout_line(&out).map_err(|e| (1, e))? == StdoutWrite::BrokenPipe {
+        return Ok(ExitCode::SUCCESS);
+    }
+    Ok(ExitCode::from(report.exit_code))
 }
 
 fn resolve_alarms_log(cfg: &hurld::schema::RulesConfig) -> PathBuf {
@@ -776,6 +814,26 @@ fn main() -> ExitCode {
             mode.into(),
             json || output == OutputFormat::Json,
         ),
+        Commands::Doctor {
+            json,
+            output,
+            rules,
+            yeet_bin,
+            state_dir,
+        } => {
+            return match cmd_doctor(
+                json || output == OutputFormat::Json,
+                rules,
+                yeet_bin,
+                state_dir,
+            ) {
+                Ok(code) => code,
+                Err((code, msg)) => {
+                    eprintln!("hurld: {msg}");
+                    ExitCode::from(code)
+                }
+            };
+        }
         Commands::Docs {
             reference,
             json,
