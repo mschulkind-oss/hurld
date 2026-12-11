@@ -217,7 +217,7 @@ Processes can saturate multiple CPU cores or thrash the scheduler with tens of t
 - **c6:** JS and Rust unit tests verify `cpu_us`/`ctx_switch` aggregation, hotspot ranking, watchdog rule firing (`per_comm` and `comm_group`), and `hurld summary` output, and `just check` passes.
 
 
-1. 💬 **OQ-OC2289870317262775043: QUESTION: How should the drain break the `build` <-> `design` post-gate review loop on `item-m4-cpu-churn-tracking` when the post-gate reviewer flags `docs/design/disk-cpu-churn-and-exec-routing.md` as stale against the unlanded candidate commit (`470c716` / `a8550c5`), while the design seat cannot mark D3 built on trunk (`c3c6c0c`) ahead of landing and the build item's `paths` (`bpf/,yeet/,src/,rules.toml,tests/`) excludes `docs/`?**
+1. ✅ **OQ-OC2289870317262775043: QUESTION: How should the drain break the `build` <-> `design` post-gate review loop on `item-m4-cpu-churn-tracking` when the post-gate reviewer flags `docs/design/disk-cpu-churn-and-exec-routing.md` as stale against the unlanded candidate commit (`470c716` / `a8550c5`), while the design seat cannot mark D3 built on trunk (`c3c6c0c`) ahead of landing and the build item's `paths` (`bpf/,yeet/,src/,rules.toml,tests/`) excludes `docs/`?**
 
    <!-- vantage: question id=OQ-OC2289870317262775043 -->
 

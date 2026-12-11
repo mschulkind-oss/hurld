@@ -224,7 +224,7 @@ Both the live runner and the log follower currently spawn `podman ps` and walk t
 - **c5:** Deterministic unit tests verify all state transitions without sleeping or spawning `podman`, and `just check` passes.
 
 
-1. 💬 **OQ-OC32286869617404365: QUESTION: How should the deadlock on `item-m3-cgroup-refresh-backoff` be broken when the post-gate review rejects the build candidate for `docs/design/daemon-lifecycle-hardening.md` still stating D5 is unbuilt on trunk (`1fcbd83`), while the build item is scoped to `paths="src/,tests/"` and the design seat is forbidden from marking unlanded code as built on trunk or editing the `tillr: item` directive?**
+1. ✅ **OQ-OC32286869617404365: QUESTION: How should the deadlock on `item-m3-cgroup-refresh-backoff` be broken when the post-gate review rejects the build candidate for `docs/design/daemon-lifecycle-hardening.md` still stating D5 is unbuilt on trunk (`1fcbd83`), while the build item is scoped to `paths="src/,tests/"` and the design seat is forbidden from marking unlanded code as built on trunk or editing the `tillr: item` directive?**
 
    <!-- vantage: question id=OQ-OC32286869617404365 -->
 
