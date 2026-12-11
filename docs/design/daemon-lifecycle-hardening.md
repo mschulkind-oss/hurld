@@ -2,7 +2,7 @@
 title: "Harden hurld daemon lifecycle with signal reaping, live rules reload, and cgroup backoff"
 status: accepted
 stage: DECIDED
-next: "Implement graceful signal shutdown, SIGHUP live rules reload, and cgroup refresh backoff"
+next: "Implement cgroup refresh backoff policy (CgroupRefreshPolicy)"
 tags: [design, daemon, signals, watchdog, cgroup]
 vantage:
   status-chip: true
@@ -10,11 +10,11 @@ vantage:
 
 # Harden hurld daemon lifecycle with signal reaping, live rules reload, and cgroup backoff
 
-**Status:** 2026-12-10. Nothing built. Evidence verified at `5261dab`.
+**Status:** 2026-12-11. Partially built: graceful signal shutdown and child process-group reaping (D1–D2) landed in `f63ce0f`, and `SIGHUP` live rules reload with `ExecReload` (D3–D4) landed in `63c07ef`; cgroup refresh backoff (D5) remains unbuilt. Evidence verified at `b1d6cab`.
 
 > **In short.** Isolate the Stage 1 `yeet` collector in its own process group driven by a Unix self-pipe signal loop so `SIGTERM`/`SIGINT` cleanly reap the subtree and flush logs, `SIGHUP` atomically reloads `rules.toml` while preserving sustained-window state, and an exponential backoff policy stops redundant `podman ps` and `/sys/fs/cgroup` walks when no unknown `cgroup_id`s appear.
 
-**Why it matters.** Today `hurld run` exits abruptly on `SIGTERM`/`SIGINT` without reaping child process groups or flushing cleanly, requires a full restart (dropping active sustained-window streaks and cooldowns) to tune `rules.toml`, and spawns `podman ps` plus a full `/sys/fs/cgroup` walk every 60 seconds even on a quiet host.
+**Why it matters.** Prior to this effort, `hurld run` exited abruptly on `SIGTERM`/`SIGINT` without reaping child process groups or flushing cleanly and required a full restart (dropping active sustained-window streaks and cooldowns) to tune `rules.toml`. With signal shutdown (`f63ce0f`) and `SIGHUP` live reload (`63c07ef`) now landed, `hurld` still spawns `podman ps` plus a full `/sys/fs/cgroup` walk every 60 seconds even on a quiet host.
 
 **The shape.** A Unix self-pipe signal loop in `hurld` drives graceful process-group shutdown and `SIGHUP` hot-reloads on `WatchdogEngine`, paired with a pure `CgroupRefreshPolicy` state machine that backs off steady-state refreshes and reacts quickly to new unknown `cgroup_id`s.
 
@@ -41,11 +41,11 @@ Four principles govern every trade-off below:
 
 ## 2. What exists today
 
-The current daemon loops in [src/main.rs](../../src/main.rs), [src/watchdog.rs](../../src/watchdog.rs), and [src/cgroup.rs](../../src/cgroup.rs) have three operational gaps:
+As of `b1d6cab` (after `f63ce0f` and `63c07ef` landed the first two slices of this design), [src/signal.rs](../../src/signal.rs), [src/main.rs](../../src/main.rs), [src/watchdog.rs](../../src/watchdog.rs), [hurld.service.in](../../hurld.service.in), and [src/cgroup.rs](../../src/cgroup.rs) have the following state:
 
-- **No signal handling or process-group reaping:** `cmd_run` in [src/main.rs](../../src/main.rs) spawns `yeet` in the same process group as `hurld`, blocks inside `BufReader::read_until`, and returns an error whenever `yeet` exits non-zero. On `SIGTERM` or `SIGINT`, `hurld` terminates via default signal disposition without forwarding termination to a child process group, draining buffered lines, or explicitly flushing `RotatingSink`, and `cmd_watch --follow` exits abruptly while sleeping.
-- **No live reload path:** `WatchdogEngine` in [src/watchdog.rs](../../src/watchdog.rs) accepts `RulesConfig` only in `WatchdogEngine::new` and has no method to swap `rules`, `routes`, or `default_cooldown` in place. [hurld.service.in](../../hurld.service.in) has no `ExecReload` directive.
-- **Unconditional 60-second cgroup walk:** Both `cmd_run` and `cmd_watch --follow` in [src/main.rs](../../src/main.rs) check `last_cg_refresh.elapsed() > Duration::from_secs(60)` and unconditionally call `build_cgroup_map()` in [src/cgroup.rs](../../src/cgroup.rs), which spawns `podman ps` and recursively walks `/sys/fs/cgroup` 1,440 times per day even when zero unknown `cgroup_id`s appear, yet can still wait up to 60 seconds to identify a newly started container.
+- **Signal handling and process-group reaping (built in `f63ce0f`):** [src/signal.rs](../../src/signal.rs) implements `SignalPipe` (`libc::pipe2`, `libc::sigaction` for `SIGTERM`/`SIGINT`/`SIGHUP`), `poll_fds` (`libc::poll`), `set_nonblocking`, `send_pgid_signal`, and `DEFAULT_SHUTDOWN_GRACE_MS` (`5_000`), backed by `libc = "0.2"` in [Cargo.toml](../../Cargo.toml). In [src/main.rs](../../src/main.rs), `cmd_run` spawns `yeet` with `.process_group(0)`, reads non-blocking stdout via `stdout.read(&mut chunk)` multiplexed with `poll_fds`, forwards `SIGTERM` to `-child_pgid` with a 5-second grace deadline before `SIGKILL` escalation, drains remaining lines into `RotatingSink`, calls `sink.flush()`, reaps via `reap_child_with_grace`, and exits `0`; `cmd_watch --follow` polls `sig_pipe.read_fd()` via `poll_fds` and exits `Ok(())` on `SIGTERM`/`SIGINT`.
+- **Live `SIGHUP` rules reload (built in `63c07ef`):** [src/watchdog.rs](../../src/watchdog.rs) implements `WatchdogEngine::reload_config` and `ReloadSummary`, retaining `streaks` and `last_fired` for surviving rule IDs, pruning removed rules, and retaining `redacted_buckets`. Both `cmd_run` and `cmd_watch --follow` in [src/main.rs](../../src/main.rs) handle `SignalEvent::Hup` via `reload_rules_from_path`, and [hurld.service.in](../../hurld.service.in) sets `ExecReload=/bin/kill -HUP $MAINPID`.
+- **Unconditional 60-second cgroup walk (unbuilt):** Both `cmd_watch --follow` ([src/main.rs](../../src/main.rs#L405-L408)) and `cmd_run` via `process_yeet_line` ([src/main.rs](../../src/main.rs#L430-L433)) still check `last_cg_refresh.elapsed() > Duration::from_secs(60)` and unconditionally call `build_cgroup_map()` in [src/cgroup.rs](../../src/cgroup.rs), which spawns `podman ps` and recursively walks `/sys/fs/cgroup` 1,440 times per day even when zero unknown `cgroup_id`s appear, yet can still wait up to 60 seconds to identify a newly started container.
 
 ## 3. Proposed design
 
@@ -154,10 +154,10 @@ Separate the pure scheduling decision in [src/cgroup.rs](../../src/cgroup.rs) fr
 
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
-| D1 | **Designer:** Use a `libc` self-pipe (`pipe2` + `sigaction` + `poll`) on the main loop for `SIGTERM`, `SIGINT`, and `SIGHUP`, avoiding an async runtime and avoiding new crates outside [Cargo.lock](../../Cargo.lock). | 2026-12-10 | [§3.1](#31-signal-delivery-via-a-unix-self-pipe) | No |
-| D2 | **Designer:** Spawn `yeet` in its own process group (`process_group(0)`), forward `SIGTERM` to `-child_pgid` with a `5000 ms` grace deadline before `SIGKILL` escalation, drain remaining stdout into `RotatingSink`, flush the sink, and exit `0` on graceful signal. | 2026-12-10 | [§3.2](#32-graceful-sigtermsigint-shutdown-and-process-group-reaping) | No |
-| D3 | **Designer:** On `SIGHUP`, atomically reload `rules.toml` in `hurld run` and `hurld watch --follow`, retaining `streaks` and `last_fired` for surviving rule IDs, pruning removed rule IDs, retaining `redacted_buckets` unconditionally, and keeping the prior config unchanged on parse/I/O error. | 2026-12-10 | [§3.3](#33-sighup-live-rulestoml-reload-without-dropping-state) | No |
-| D4 | **Designer:** Add `ExecReload=/bin/kill -HUP $MAINPID` to [hurld.service.in](../../hurld.service.in) so `systemctl --user reload hurld` triggers live reload. | 2026-12-10 | [§3.3](#33-sighup-live-rulestoml-reload-without-dropping-state) | No |
+| D1 | **Designer:** Use a `libc` self-pipe (`pipe2` + `sigaction` + `poll`) on the main loop for `SIGTERM`, `SIGINT`, and `SIGHUP`, avoiding an async runtime and avoiding new crates outside [Cargo.lock](../../Cargo.lock). | 2026-12-10 | [§3.1](#31-signal-delivery-via-a-unix-self-pipe) | Yes (`f63ce0f`) |
+| D2 | **Designer:** Spawn `yeet` in its own process group (`process_group(0)`), forward `SIGTERM` to `-child_pgid` with a `5000 ms` grace deadline before `SIGKILL` escalation, drain remaining stdout into `RotatingSink`, flush the sink, and exit `0` on graceful signal. | 2026-12-10 | [§3.2](#32-graceful-sigtermsigint-shutdown-and-process-group-reaping) | Yes (`f63ce0f`) |
+| D3 | **Designer:** On `SIGHUP`, atomically reload `rules.toml` in `hurld run` and `hurld watch --follow`, retaining `streaks` and `last_fired` for surviving rule IDs, pruning removed rule IDs, retaining `redacted_buckets` unconditionally, and keeping the prior config unchanged on parse/I/O error. | 2026-12-10 | [§3.3](#33-sighup-live-rulestoml-reload-without-dropping-state) | Yes (`63c07ef`) |
+| D4 | **Designer:** Add `ExecReload=/bin/kill -HUP $MAINPID` to [hurld.service.in](../../hurld.service.in) so `systemctl --user reload hurld` triggers live reload. | 2026-12-10 | [§3.3](#33-sighup-live-rulestoml-reload-without-dropping-state) | Yes (`63c07ef`) |
 | D5 | **Designer:** Replace the unconditional 60 s cgroup refresh with `CgroupRefreshPolicy`: steady-state exponential backoff (`60 s → 1800 s`) when no unknown `cgroup_id`s appear, and reactive unknown-ID refresh with storm-protection backoff (`5 s → 60 s`) for unresolvable IDs. | 2026-12-10 | [§3.4](#34-cgroup-refresh-backoff-policy) | No |
 
 ## 8. Build Items
