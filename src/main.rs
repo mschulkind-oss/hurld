@@ -16,8 +16,9 @@ use hurld::cgroup::{
     default_metrics_log, default_rules_path, default_yeet_script, expand_tilde,
 };
 use hurld::cli_docs::{build_docs_json, build_schema_v1, format_docs_index, format_docs_reference};
+use hurld::disk::DiskSampler;
 use hurld::doctor::{DoctorOptions, format_doctor_table, run_doctor};
-use hurld::schema::{Hotspot, PerfRecord};
+use hurld::schema::{DiskSample, Hotspot, PerfRecord, SCHEMA_PERF};
 use hurld::signal::{
     DEFAULT_SHUTDOWN_GRACE_MS, SignalEvent, SignalPipe, poll_fds, send_pgid_signal, set_nonblocking,
 };
@@ -284,12 +285,16 @@ fn reload_rules_from_path(
     engine: &mut WatchdogEngine,
     runner: &mut DeepProbeRunner,
     alarms_log: &mut PathBuf,
+    mountpoints: Option<&mut Vec<String>>,
 ) {
     match load_rules(rules_path) {
         Ok(cfg) => {
             let next_alarms_log = resolve_alarms_log(&cfg);
             let next_defaults = cfg.defaults.clone();
             let summary = engine.reload_config(cfg);
+            if let Some(mp) = mountpoints {
+                *mp = next_defaults.mountpoints.clone();
+            }
             runner.set_defaults(next_defaults);
             *alarms_log = next_alarms_log;
             eprintln!(
@@ -371,7 +376,7 @@ fn cmd_watch(
             return Ok(());
         }
         if hup {
-            reload_rules_from_path(&rules_path, &mut engine, &mut runner, &mut alarms_log);
+            reload_rules_from_path(&rules_path, &mut engine, &mut runner, &mut alarms_log, None);
         }
         let _ = poll_fds(&[sig_pipe.read_fd()], 1_000).map_err(|e| format!("poll error: {e}"))?;
     }
@@ -391,7 +396,7 @@ fn cmd_watch(
             return Ok(());
         }
         if hup {
-            reload_rules_from_path(&rules_path, &mut engine, &mut runner, &mut alarms_log);
+            reload_rules_from_path(&rules_path, &mut engine, &mut runner, &mut alarms_log, None);
         }
         if broken_pipe.load(Ordering::SeqCst) {
             return Ok(());
@@ -439,7 +444,13 @@ fn cmd_watch(
                     return Ok(());
                 }
                 if hup {
-                    reload_rules_from_path(&rules_path, &mut engine, &mut runner, &mut alarms_log);
+                    reload_rules_from_path(
+                        &rules_path,
+                        &mut engine,
+                        &mut runner,
+                        &mut alarms_log,
+                        None,
+                    );
                 }
                 maybe_refresh_cgroups(&mut cg_policy, &mut engine, &[], Instant::now());
             }
@@ -472,36 +483,85 @@ fn process_yeet_line(
     broken_pipe: &Arc<AtomicBool>,
     active_probe: &mut Option<JoinHandle<()>>,
     cg_policy: &mut CgroupRefreshPolicy,
+    mountpoints: &[String],
+    disk_sampler: &mut DiskSampler,
 ) -> Result<(), String> {
-    sink.write_line(line)
-        .map_err(|e| format!("sink write error: {e}"))?;
+    process_yeet_line_with(
+        line,
+        sink,
+        engine,
+        runner,
+        alarms_log,
+        out_lock,
+        broken_pipe,
+        active_probe,
+        cg_policy,
+        mountpoints,
+        |mp| disk_sampler.sample_mountpoints(mp),
+    )
+}
 
-    if let Ok(text) = std::str::from_utf8(line) {
-        let trimmed = text.trim();
-        if trimmed.starts_with('{')
-            && let Ok(rec) = serde_json::from_str::<PerfRecord>(trimmed)
+#[allow(clippy::too_many_arguments)]
+fn process_yeet_line_with<F>(
+    line: &[u8],
+    sink: &mut RotatingSink,
+    engine: &mut WatchdogEngine,
+    runner: &DeepProbeRunner,
+    alarms_log: &Path,
+    out_lock: &Arc<Mutex<()>>,
+    broken_pipe: &Arc<AtomicBool>,
+    active_probe: &mut Option<JoinHandle<()>>,
+    cg_policy: &mut CgroupRefreshPolicy,
+    mountpoints: &[String],
+    mut sample_disks: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[String]) -> Vec<DiskSample>,
+{
+    let parsed = std::str::from_utf8(line)
+        .ok()
+        .map(str::trim)
+        .filter(|trimmed| trimmed.starts_with('{'))
+        .and_then(|trimmed| serde_json::from_str::<PerfRecord>(trimmed).ok());
+
+    let Some(mut rec) = parsed else {
+        sink.write_line(line)
+            .map_err(|e| format!("sink write error: {e}"))?;
+        return Ok(());
+    };
+
+    maybe_refresh_cgroups(cg_policy, engine, &rec.hotspots, Instant::now());
+
+    if rec.schema == SCHEMA_PERF && !mountpoints.is_empty() {
+        rec.disks = sample_disks(mountpoints);
+        let mut encoded = serde_json::to_vec(&rec)
+            .map_err(|e| format!("failed to serialize perf record: {e}"))?;
+        encoded.push(b'\n');
+        sink.write_line(&encoded)
+            .map_err(|e| format!("sink write error: {e}"))?;
+    } else {
+        sink.write_line(line)
+            .map_err(|e| format!("sink write error: {e}"))?;
+    }
+
+    for triggered in engine.process_record_with_context(&rec) {
+        if active_probe.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(h) = active_probe.take()
         {
-            maybe_refresh_cgroups(cg_policy, engine, &rec.hotspots, Instant::now());
-            for triggered in engine.process_record_with_context(&rec) {
-                if active_probe.as_ref().is_some_and(|h| h.is_finished())
-                    && let Some(h) = active_probe.take()
-                {
-                    let _ = h.join();
-                }
-                if let Some(h) = dispatch_triggered_alarm_checked(
-                    triggered,
-                    Some(runner),
-                    alarms_log,
-                    out_lock,
-                    true,
-                    broken_pipe,
-                ) {
-                    *active_probe = Some(h);
-                }
-                if broken_pipe.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-            }
+            let _ = h.join();
+        }
+        if let Some(h) = dispatch_triggered_alarm_checked(
+            triggered,
+            Some(runner),
+            alarms_log,
+            out_lock,
+            true,
+            broken_pipe,
+        ) {
+            *active_probe = Some(h);
+        }
+        if broken_pipe.load(Ordering::SeqCst) {
+            return Ok(());
         }
     }
     Ok(())
@@ -556,6 +616,8 @@ fn cmd_run(
     let cfg = load_rules(&rules_path)
         .map_err(|e| format!("failed to load rules from {}: {e}", rules_path.display()))?;
     let mut alarms_log = resolve_alarms_log(&cfg);
+    let mut mountpoints = cfg.defaults.mountpoints.clone();
+    let mut disk_sampler = DiskSampler::new();
     let sig_pipe =
         SignalPipe::new().map_err(|e| format!("failed to install signal handler: {e}"))?;
     let mut runner = DeepProbeRunner::new(yeet_bin.clone(), dp_script, cfg.defaults.clone());
@@ -670,7 +732,13 @@ fn cmd_run(
             }
         }
         if hup_requested && !shutdown_requested {
-            reload_rules_from_path(&rules_path, &mut engine, &mut runner, &mut alarms_log);
+            reload_rules_from_path(
+                &rules_path,
+                &mut engine,
+                &mut runner,
+                &mut alarms_log,
+                Some(&mut mountpoints),
+            );
         }
 
         if !escalated_sigkill && shutdown_deadline.is_some_and(|d| Instant::now() >= d) {
@@ -702,6 +770,8 @@ fn cmd_run(
                                 &broken_pipe,
                                 &mut active_probe,
                                 &mut cg_policy,
+                                &mountpoints,
+                                &mut disk_sampler,
                             )?;
                             if broken_pipe.load(Ordering::SeqCst) {
                                 break;
@@ -733,6 +803,8 @@ fn cmd_run(
             &broken_pipe,
             &mut active_probe,
             &mut cg_policy,
+            &mountpoints,
+            &mut disk_sampler,
         )?;
     }
 
@@ -889,5 +961,124 @@ mod tests {
         let mut denied = FailingWriter(io::ErrorKind::PermissionDenied);
         let err = write_line_to(&mut denied, "hello").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn process_yeet_line_attaches_disks_before_sink_and_watch_replays_identically() {
+        use hurld::schema::RulesConfig;
+        use tempfile::TempDir;
+
+        let td = TempDir::new().unwrap();
+        let metrics_path = td.path().join("metrics.ndjson");
+        let alarms_run_path = td.path().join("alarms_run.ndjson");
+        let rules_path = td.path().join("rules.toml");
+        std::fs::write(
+            &rules_path,
+            r#"
+[defaults]
+mountpoints = ["/"]
+alarms_log = ""
+
+[[rules]]
+id = "disk-critical"
+metric = "disk_free_pct"
+scope = "per_mount"
+threshold = 10.0
+consecutive = 1
+severity = "blocker"
+"#,
+        )
+        .unwrap();
+
+        let cfg: RulesConfig = load_rules(&rules_path).unwrap();
+        let mountpoints = cfg.defaults.mountpoints.clone();
+        let runner = DeepProbeRunner::new(
+            PathBuf::from("yeet"),
+            PathBuf::from("deep_probe.js"),
+            cfg.defaults.clone(),
+        );
+        let mut engine = WatchdogEngine::new(cfg, std::collections::HashMap::new());
+        let mut sink = RotatingSink::new(&metrics_path, 1024 * 1024).unwrap();
+        let out_lock = Arc::new(Mutex::new(()));
+        let broken_pipe = Arc::new(AtomicBool::new(false));
+        let mut active_probe = None;
+        let mut last_cg_refresh = Instant::now();
+
+        let raw_line = b"{\"schema\":\"hurld/v1\",\"ts\":\"2026-12-10T04:00:00Z\",\"interval_ms\":10000,\"hotspots\":[]}\n";
+
+        // 1) Empty mountpoints -> zero sampler calls and no "disks" field written
+        let mut sampler_calls = 0usize;
+        process_yeet_line_with(
+            raw_line,
+            &mut sink,
+            &mut engine,
+            &runner,
+            &alarms_run_path,
+            &out_lock,
+            &broken_pipe,
+            &mut active_probe,
+            &mut last_cg_refresh,
+            &[],
+            |_| {
+                sampler_calls += 1;
+                Vec::new()
+            },
+        )
+        .unwrap();
+        assert_eq!(sampler_calls, 0);
+
+        // 2) Non-empty mountpoints -> attaches disks before sink write and evaluates alarm
+        process_yeet_line_with(
+            raw_line,
+            &mut sink,
+            &mut engine,
+            &runner,
+            &alarms_run_path,
+            &out_lock,
+            &broken_pipe,
+            &mut active_probe,
+            &mut last_cg_refresh,
+            &mountpoints,
+            |mp| {
+                assert_eq!(mp, &["/"]);
+                vec![DiskSample {
+                    mount: "/".to_string(),
+                    total_bytes: 1000,
+                    avail_bytes: 50,
+                    used_bytes: 950,
+                    free_pct: 5.0,
+                }]
+            },
+        )
+        .unwrap();
+        sink.flush().unwrap();
+
+        let metrics_raw = std::fs::read_to_string(&metrics_path).unwrap();
+        let lines: Vec<&str> = metrics_raw.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].contains("\"disks\""));
+        assert!(lines[1].contains("\"disks\""));
+
+        let run_alarms_raw = std::fs::read_to_string(&alarms_run_path).unwrap();
+        let run_alarm: hurld::schema::AlarmEvent =
+            serde_json::from_str(run_alarms_raw.trim()).unwrap();
+        assert_eq!(run_alarm.rule_id, "disk-critical");
+        assert_eq!(run_alarm.scope, "host");
+        assert_eq!(run_alarm.comm, "/");
+
+        // 3) Offline watch replay from metrics.ndjson reproduces the exact same alarm
+        let watch_cfg = load_rules(&rules_path).unwrap();
+        let mut watch_engine = WatchdogEngine::new(watch_cfg, std::collections::HashMap::new());
+        let watch_now = hurld::summary::parse_iso("2026-12-10T04:01:00Z");
+        let records = load_records(&metrics_path, 10.0, watch_now);
+        let mut replayed = Vec::new();
+        for rec in &records {
+            replayed.extend(watch_engine.process_record(rec));
+        }
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].rule_id, run_alarm.rule_id);
+        assert_eq!(replayed[0].value, run_alarm.value);
+        assert_eq!(replayed[0].scope, run_alarm.scope);
+        assert_eq!(replayed[0].comm, run_alarm.comm);
     }
 }

@@ -36,6 +36,19 @@ where
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct DiskSample {
+    pub mount: String,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub avail_bytes: u64,
+    #[serde(default)]
+    pub used_bytes: u64,
+    #[serde(default)]
+    pub free_pct: f64,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PerfRecord {
     pub schema: String,
@@ -45,6 +58,8 @@ pub struct PerfRecord {
     pub interval_ms: u64,
     #[serde(default)]
     pub hotspots: Vec<Hotspot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<DiskSample>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -100,6 +115,8 @@ pub struct DefaultsConfig {
     pub deep_probe_top: usize,
     #[serde(default = "default_deep_probe_timeout_ms")]
     pub deep_probe_timeout_ms: u64,
+    #[serde(default)]
+    pub mountpoints: Vec<String>,
 }
 
 impl Default for DefaultsConfig {
@@ -111,6 +128,7 @@ impl Default for DefaultsConfig {
             deep_probe_freq: default_deep_probe_freq(),
             deep_probe_top: default_deep_probe_top(),
             deep_probe_timeout_ms: default_deep_probe_timeout_ms(),
+            mountpoints: Vec::new(),
         }
     }
 }
@@ -162,6 +180,12 @@ pub struct RuleConfig {
     pub deep_probe: bool,
     #[serde(default)]
     pub deep_probe_duration_ms: Option<u64>,
+    #[serde(default)]
+    pub comparator: Option<String>,
+    #[serde(default)]
+    pub mounts: Vec<String>,
+    #[serde(default)]
+    pub growth_window_sec: Option<f64>,
 }
 
 fn default_scope_kind() -> String {
@@ -234,4 +258,14 @@ pub struct AlarmDetails {
     pub max_stall_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspaces: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avail_gib: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_gib: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub growth_gib_per_min: Option<f64>,
 }

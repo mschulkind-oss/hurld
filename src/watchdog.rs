@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,14 +11,56 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 
 use crate::schema::{
-    AlarmDetails, AlarmEvent, DefaultsConfig, Hotspot, PerfRecord, RouteConfig, RulesConfig,
-    SCHEMA_ALARM, SCHEMA_DEEP_PROBE, SCHEMA_PERF,
+    AlarmDetails, AlarmEvent, DefaultsConfig, DiskSample, Hotspot, PerfRecord, RouteConfig,
+    RulesConfig, SCHEMA_ALARM, SCHEMA_DEEP_PROBE, SCHEMA_PERF,
 };
 use crate::summary::parse_iso;
 
+const GIB: f64 = 1_073_741_824.0;
+const MAX_DISK_HISTORY: usize = 60;
+const MIN_GROWTH_DT_SEC: f64 = 5.0;
+const MAX_DISK_GAP_SEC: f64 = 600.0;
+const DEFAULT_GROWTH_WINDOW_SEC: f64 = 60.0;
+const MIN_GROWTH_WINDOW_SEC: f64 = 10.0;
+
+fn round2(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
+
 pub fn load_rules(path: &Path) -> io::Result<RulesConfig> {
     let raw = fs::read_to_string(path)?;
-    toml::from_str(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let cfg: RulesConfig =
+        toml::from_str(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    for rule in &cfg.rules {
+        if let Some(cmp) = rule.comparator.as_deref()
+            && cmp != "gte"
+            && cmp != "lte"
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "rule '{}' has invalid comparator '{}'; expected 'gte' or 'lte'",
+                    rule.id, cmp
+                ),
+            ));
+        }
+    }
+    Ok(cfg)
+}
+
+fn effective_comparator(rule: &crate::schema::RuleConfig) -> &str {
+    match rule.comparator.as_deref() {
+        Some(cmp) => cmp,
+        None if rule.metric == "disk_free_pct" => "lte",
+        None => "gte",
+    }
+}
+
+fn matches_threshold(val: f64, rule: &crate::schema::RuleConfig) -> bool {
+    match effective_comparator(rule) {
+        "lte" => val <= rule.threshold,
+        _ => val >= rule.threshold,
+    }
 }
 
 fn metric_value(row: &Hotspot, metric: &str, interval_sec: f64) -> f64 {
@@ -105,6 +147,7 @@ pub struct WatchdogEngine {
     streaks: HashMap<(String, String, String), usize>,
     last_fired: HashMap<(String, String, String), f64>,
     redacted_buckets: HashMap<String, String>,
+    disk_history: HashMap<String, VecDeque<(f64, u64)>>,
 }
 
 impl WatchdogEngine {
@@ -117,6 +160,7 @@ impl WatchdogEngine {
             streaks: HashMap::new(),
             last_fired: HashMap::new(),
             redacted_buckets: HashMap::new(),
+            disk_history: HashMap::new(),
         }
     }
 
@@ -139,6 +183,14 @@ impl WatchdogEngine {
         let pruned_streaks = before_streaks.saturating_sub(retained_streaks);
         self.last_fired
             .retain(|(rule_id, _, _), _| new_rule_ids.contains(rule_id));
+        let configured_mounts: HashSet<&str> = cfg
+            .defaults
+            .mountpoints
+            .iter()
+            .map(String::as_str)
+            .collect();
+        self.disk_history
+            .retain(|mount, _| configured_mounts.contains(mount.as_str()));
         self.rules = cfg.rules;
         self.routes = cfg.routes;
         self.default_cooldown = cfg.defaults.cooldown_sec;
@@ -171,6 +223,47 @@ impl WatchdogEngine {
         bucket
     }
 
+    fn update_disk_history(&mut self, ts_epoch: f64, disks: &[DiskSample]) {
+        for sample in disks {
+            let queue = self.disk_history.entry(sample.mount.clone()).or_default();
+            if let Some(&(latest_ts, _)) = queue.back()
+                && (ts_epoch <= latest_ts || (ts_epoch - latest_ts) > MAX_DISK_GAP_SEC)
+            {
+                queue.clear();
+            }
+            queue.push_back((ts_epoch, sample.used_bytes));
+            while queue.len() > MAX_DISK_HISTORY {
+                queue.pop_front();
+            }
+        }
+    }
+
+    fn disk_growth_gib_per_min(
+        &self,
+        sample: &DiskSample,
+        ts_epoch: f64,
+        growth_window_sec: Option<f64>,
+    ) -> f64 {
+        let Some(queue) = self.disk_history.get(&sample.mount) else {
+            return 0.0;
+        };
+        let window = growth_window_sec
+            .unwrap_or(DEFAULT_GROWTH_WINDOW_SEC)
+            .max(MIN_GROWTH_WINDOW_SEC);
+        let baseline = queue
+            .iter()
+            .find(|&&(t, _)| ts_epoch - t <= window)
+            .or_else(|| queue.front());
+        let Some(&(t0, u0)) = baseline else {
+            return 0.0;
+        };
+        let dt_sec = ts_epoch - t0;
+        if dt_sec < MIN_GROWTH_DT_SEC || sample.used_bytes <= u0 {
+            return 0.0;
+        }
+        ((sample.used_bytes - u0) as f64 / GIB) / (dt_sec / 60.0)
+    }
+
     pub fn process_record(&mut self, rec: &PerfRecord) -> Vec<AlarmEvent> {
         self.process_record_with_context(rec)
             .into_iter()
@@ -192,6 +285,8 @@ impl WatchdogEngine {
             .map(|dt| dt.timestamp_millis() as f64 / 1000.0)
             .unwrap_or_else(|| Utc::now().timestamp_millis() as f64 / 1000.0);
 
+        self.update_disk_history(ts_epoch, &rec.disks);
+
         let mut fired = Vec::new();
         let mut active_keys: HashSet<(String, String, String)> = HashSet::new();
 
@@ -206,7 +301,7 @@ impl WatchdogEngine {
                 for h in &rec.hotspots {
                     let raw_scope = self.scope_label(&h.cgroup_id);
                     let val = metric_value(h, &rule.metric, interval_sec);
-                    if val >= rule.threshold {
+                    if matches_threshold(val, rule) {
                         let target_cg =
                             is_positive_cgroup_id(&h.cgroup_id).then(|| h.cgroup_id.clone());
                         candidates.push((
@@ -221,6 +316,7 @@ impl WatchdogEngine {
                                 stalls_50ms: Some(h.stalls_50ms),
                                 max_stall_ms: Some(h.max_stall_ms),
                                 workspaces: None,
+                                ..Default::default()
                             },
                             target_cg,
                         ));
@@ -251,7 +347,7 @@ impl WatchdogEngine {
                     }
                 }
                 let val = metric_value(&agg, &rule.metric, interval_sec);
-                if val >= rule.threshold {
+                if matches_threshold(val, rule) {
                     let group_scope = rule.group_scope.as_deref().unwrap_or("group");
                     let target_cg = if matched_cgroup_ids.len() == 1 {
                         matched_cgroup_ids
@@ -273,9 +369,39 @@ impl WatchdogEngine {
                             stalls_50ms: Some(agg.stalls_50ms),
                             max_stall_ms: Some(agg.max_stall_ms),
                             workspaces: Some(matched_scopes.len()),
+                            ..Default::default()
                         },
                         target_cg,
                     ));
+                }
+            } else if rule.scope == "per_mount" {
+                for sample in &rec.disks {
+                    if !rule.mounts.is_empty() && !rule.mounts.iter().any(|m| m == &sample.mount) {
+                        continue;
+                    }
+                    let growth =
+                        self.disk_growth_gib_per_min(sample, ts_epoch, rule.growth_window_sec);
+                    let val = match rule.metric.as_str() {
+                        "disk_free_pct" => sample.free_pct,
+                        "disk_growth_gib_per_min" => growth,
+                        _ => 0.0,
+                    };
+                    if matches_threshold(val, rule) {
+                        candidates.push((
+                            "host".to_string(),
+                            sample.mount.clone(),
+                            val,
+                            AlarmDetails {
+                                mount: Some(sample.mount.clone()),
+                                free_pct: Some(sample.free_pct),
+                                avail_gib: Some(round2(sample.avail_bytes as f64 / GIB)),
+                                total_gib: Some(round2(sample.total_bytes as f64 / GIB)),
+                                growth_gib_per_min: Some(round2(growth)),
+                                ..Default::default()
+                            },
+                            None,
+                        ));
+                    }
                 }
             }
 

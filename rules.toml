@@ -7,6 +7,8 @@
 [defaults]
 cooldown_sec = 1800
 alarms_log = "~/.local/state/hurld/alarms.ndjson"
+# Local filesystems to sample for disk headroom and growth-rate rules:
+mountpoints = ["/"]
 # Optional Stage 2 on-alarm deep-probe defaults:
 # deep_probe_duration_ms = 5000
 # deep_probe_freq = 499
@@ -96,6 +98,33 @@ description = "Sustained exclusive btrfs_tree_lock_nested write-lock storm"
 metric = "btrfs_wlock_per_s"
 scope = "per_comm"
 threshold = 10000.0
+consecutive = 3
+severity = "major"
+
+[[rules]]
+id = "disk-headroom-low"
+description = "Mountpoint unprivileged free space <= 15%"
+metric = "disk_free_pct"
+scope = "per_mount"
+threshold = 15.0
+consecutive = 3
+severity = "major"
+
+[[rules]]
+id = "disk-headroom-critical"
+description = "Mountpoint unprivileged free space <= 5%"
+metric = "disk_free_pct"
+scope = "per_mount"
+threshold = 5.0
+consecutive = 1
+severity = "blocker"
+
+[[rules]]
+id = "disk-growth-surge"
+description = "Sustained mountpoint disk usage growth >= 1.0 GiB/min"
+metric = "disk_growth_gib_per_min"
+scope = "per_mount"
+threshold = 1.0
 consecutive = 3
 severity = "major"
 

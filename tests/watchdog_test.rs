@@ -5,8 +5,8 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use hurld::schema::{
-    AlarmDetails, AlarmEvent, DefaultsConfig, Hotspot, PerfRecord, RouteConfig, RuleConfig,
-    RulesConfig, SCHEMA_ALARM, SCHEMA_PERF,
+    AlarmDetails, AlarmEvent, DefaultsConfig, DiskSample, Hotspot, PerfRecord, RouteConfig,
+    RuleConfig, RulesConfig, SCHEMA_ALARM, SCHEMA_PERF,
 };
 use hurld::watchdog::{
     DeepProbeRunner, TriggeredAlarm, WatchdogEngine, dispatch_alarm_with, dispatch_triggered_alarm,
@@ -19,6 +19,36 @@ fn make_record(ts: &str, hotspots: Vec<Hotspot>) -> PerfRecord {
         ts: ts.to_string(),
         interval_ms: 10_000,
         hotspots,
+        disks: Vec::new(),
+    }
+}
+
+fn make_disk_record(ts: &str, disks: Vec<DiskSample>) -> PerfRecord {
+    PerfRecord {
+        schema: SCHEMA_PERF.to_string(),
+        ts: ts.to_string(),
+        interval_ms: 10_000,
+        hotspots: Vec::new(),
+        disks,
+    }
+}
+
+fn make_disk_sample(mount: &str, total_gib: f64, used_gib: f64) -> DiskSample {
+    const GIB: f64 = 1_073_741_824.0;
+    let total_bytes = (total_gib * GIB).round() as u64;
+    let used_bytes = (used_gib * GIB).round() as u64;
+    let avail_bytes = total_bytes.saturating_sub(used_bytes);
+    let free_pct = if total_bytes == 0 {
+        0.0
+    } else {
+        ((avail_bytes as f64 / total_bytes as f64) * 10_000.0).round() / 100.0
+    };
+    DiskSample {
+        mount: mount.to_string(),
+        total_bytes,
+        avail_bytes,
+        used_bytes,
+        free_pct,
     }
 }
 
@@ -44,6 +74,9 @@ fn test_cfg() -> RulesConfig {
                 route_owner: None,
                 deep_probe: false,
                 deep_probe_duration_ms: None,
+                comparator: None,
+                mounts: Vec::new(),
+                growth_window_sec: None,
             },
             RuleConfig {
                 id: "container-budget".to_string(),
@@ -59,6 +92,9 @@ fn test_cfg() -> RulesConfig {
                 route_owner: Some("containers".to_string()),
                 deep_probe: false,
                 deep_probe_duration_ms: None,
+                comparator: None,
+                mounts: Vec::new(),
+                growth_window_sec: None,
             },
         ],
         routes: vec![
@@ -667,4 +703,252 @@ fn reload_config_prunes_removed_and_handles_empty_rules() {
         eng.process_record(&make_record("2026-12-10T04:00:10Z", hot))
             .is_empty()
     );
+}
+
+#[test]
+fn load_rules_rejects_invalid_comparator_and_accepts_valid() {
+    let td = TempDir::new().unwrap();
+    let bad_path = td.path().join("bad.toml");
+    fs::write(
+        &bad_path,
+        r#"
+[[rules]]
+id = "bad-cmp"
+metric = "disk_free_pct"
+scope = "per_mount"
+threshold = 10.0
+comparator = "lt"
+"#,
+    )
+    .unwrap();
+    let err = load_rules(&bad_path).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let good_path = td.path().join("good.toml");
+    fs::write(
+        &good_path,
+        r#"
+[defaults]
+mountpoints = ["/", "/var"]
+
+[[rules]]
+id = "free-low"
+metric = "disk_free_pct"
+scope = "per_mount"
+threshold = 15.0
+mounts = ["/"]
+comparator = "lte"
+growth_window_sec = 30.0
+"#,
+    )
+    .unwrap();
+    let cfg = load_rules(&good_path).unwrap();
+    assert_eq!(cfg.defaults.mountpoints, vec!["/", "/var"]);
+    assert_eq!(cfg.rules[0].mounts, vec!["/"]);
+    assert_eq!(cfg.rules[0].comparator.as_deref(), Some("lte"));
+    assert_eq!(cfg.rules[0].growth_window_sec, Some(30.0));
+}
+
+#[test]
+fn disk_free_pct_uses_lte_default_never_redacts_host_and_filters_mounts() {
+    let td = TempDir::new().unwrap();
+    let cfg_path = td.path().join("rules.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[[rules]]
+id = "disk-low"
+metric = "disk_free_pct"
+scope = "per_mount"
+mounts = ["/"]
+threshold = 15.0
+consecutive = 2
+severity = "major"
+
+[[routes]]
+name = "redacted-all"
+redact_cgroups = true
+actions = ["log"]
+"#,
+    )
+    .unwrap();
+    let cfg = load_rules(&cfg_path).unwrap();
+    let mut eng = WatchdogEngine::new(cfg, HashMap::new());
+
+    // First sample: "/" at 10% free, "/var" at 5% free (filtered out by mounts = ["/"])
+    let s1 = vec![
+        make_disk_sample("/", 100.0, 90.0),
+        make_disk_sample("/var", 100.0, 95.0),
+    ];
+    assert!(
+        eng.process_record(&make_disk_record("2026-12-10T04:00:00Z", s1.clone()))
+            .is_empty()
+    );
+
+    // Second consecutive sample: "/" fires with scope = "host" (never redacted) and comm = "/"
+    let alarms = eng.process_record(&make_disk_record("2026-12-10T04:00:10Z", s1));
+    assert_eq!(alarms.len(), 1);
+    assert_eq!(alarms[0].rule_id, "disk-low");
+    assert_eq!(alarms[0].scope, "host");
+    assert_eq!(alarms[0].comm, "/");
+    assert_eq!(alarms[0].value, 10.0);
+    assert_eq!(alarms[0].details.mount.as_deref(), Some("/"));
+    assert_eq!(alarms[0].details.free_pct, Some(10.0));
+    assert_eq!(alarms[0].details.avail_gib, Some(10.0));
+    assert_eq!(alarms[0].details.total_gib, Some(100.0));
+    assert_eq!(alarms[0].details.growth_gib_per_min, Some(0.0));
+}
+
+#[test]
+fn disk_growth_gib_per_min_sliding_window_and_edge_cases() {
+    let td = TempDir::new().unwrap();
+    let cfg_path = td.path().join("rules.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[[rules]]
+id = "disk-surge"
+metric = "disk_growth_gib_per_min"
+scope = "per_mount"
+threshold = 1.0
+consecutive = 1
+growth_window_sec = 5.0
+severity = "major"
+"#,
+    )
+    .unwrap();
+    let cfg = load_rules(&cfg_path).unwrap();
+    let mut eng = WatchdogEngine::new(cfg, HashMap::new());
+
+    // Single sample (dt < 5s) -> rate is 0.0, does not fire
+    assert!(
+        eng.process_record(&make_disk_record(
+            "2026-12-10T04:00:00Z",
+            vec![make_disk_sample("/", 100.0, 20.0)],
+        ))
+        .is_empty()
+    );
+
+    // dt = 3s (< 5.0s) even with big jump -> rate is 0.0
+    assert!(
+        eng.process_record(&make_disk_record(
+            "2026-12-10T04:00:03Z",
+            vec![make_disk_sample("/", 100.0, 25.0)],
+        ))
+        .is_empty()
+    );
+
+    // dt = 10s (growth_window_sec=5.0 clamped to >= 10.0), +1.0 GiB over 10s = 6.0 GiB/min -> fires!
+    // Wait: oldest entry within 10s is t=04:00:00 (20.0 GiB) or t=04:00:03 (25.0 GiB);
+    // from t=04:00:00 (20.0) to t=04:00:10 (26.0) is +6.0 GiB / (10/60) = 36.0 GiB/min.
+    let alarms = eng.process_record(&make_disk_record(
+        "2026-12-10T04:00:10Z",
+        vec![make_disk_sample("/", 100.0, 26.0)],
+    ));
+    assert_eq!(alarms.len(), 1);
+    assert_eq!(alarms[0].rule_id, "disk-surge");
+    assert_eq!(alarms[0].value, 36.0);
+    assert_eq!(alarms[0].details.growth_gib_per_min, Some(36.0));
+
+    // Out-of-order / duplicate timestamp resets history -> rate 0.0
+    assert!(
+        eng.process_record(&make_disk_record(
+            "2026-12-10T04:00:10Z",
+            vec![make_disk_sample("/", 100.0, 30.0)],
+        ))
+        .is_empty()
+    );
+
+    // Gap > 600s resets history -> rate 0.0
+    assert!(
+        eng.process_record(&make_disk_record(
+            "2026-12-10T04:15:00Z",
+            vec![make_disk_sample("/", 100.0, 50.0)],
+        ))
+        .is_empty()
+    );
+
+    // Shrinking disk usage clamps negative delta to 0.0
+    assert!(
+        eng.process_record(&make_disk_record(
+            "2026-12-10T04:15:10Z",
+            vec![make_disk_sample("/", 100.0, 40.0)],
+        ))
+        .is_empty()
+    );
+}
+
+#[test]
+fn disk_history_bounded_at_60_samples_and_pruned_on_reload() {
+    let td = TempDir::new().unwrap();
+    let cfg_path = td.path().join("rules.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[defaults]
+mountpoints = ["/", "/var"]
+
+[[rules]]
+id = "disk-surge"
+metric = "disk_growth_gib_per_min"
+scope = "per_mount"
+threshold = 1.0
+consecutive = 1
+growth_window_sec = 60.0
+"#,
+    )
+    .unwrap();
+    let cfg = load_rules(&cfg_path).unwrap();
+    let mut eng = WatchdogEngine::new(cfg.clone(), HashMap::new());
+
+    // Push 70 samples at 10s intervals with steady 0.5 GiB per 10s (= 3.0 GiB/min)
+    for i in 0..70 {
+        let mins = (i * 10) / 60;
+        let secs = (i * 10) % 60;
+        let ts = format!("2026-12-10T04:{mins:02}:{secs:02}Z");
+        let used_gib = 10.0 + (i as f64) * 0.5;
+        let _ = eng.process_record(&make_disk_record(
+            &ts,
+            vec![
+                make_disk_sample("/", 200.0, used_gib),
+                make_disk_sample("/var", 200.0, 10.0),
+            ],
+        ));
+    }
+
+    // Reload removing "/var" from defaults.mountpoints
+    let mut new_cfg = cfg;
+    new_cfg.defaults.mountpoints = vec!["/".to_string()];
+    eng.reload_config(new_cfg);
+
+    // "/var" history was pruned, so a single sample at +10s for "/var" has dt=0 -> no alarm
+    let alarms = eng.process_record(&make_disk_record(
+        "2026-12-10T04:11:50Z",
+        vec![make_disk_sample("/var", 200.0, 50.0)],
+    ));
+    assert!(alarms.is_empty());
+}
+
+#[test]
+fn shipped_rules_toml_configures_root_mountpoint_and_disk_rules() {
+    let cfg = load_rules(Path::new("rules.toml")).expect("rules.toml should load");
+    assert_eq!(cfg.defaults.mountpoints, vec!["/"]);
+    let rule_ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
+    assert!(rule_ids.contains(&"disk-headroom-low"));
+    assert!(rule_ids.contains(&"disk-headroom-critical"));
+    assert!(rule_ids.contains(&"disk-growth-surge"));
+
+    let mut eng = WatchdogEngine::new(cfg, HashMap::new());
+    let alarms = eng.process_record(&make_disk_record(
+        "2026-12-10T04:00:00Z",
+        vec![make_disk_sample("/", 100.0, 96.0)],
+    ));
+    let critical = alarms
+        .iter()
+        .find(|a| a.rule_id == "disk-headroom-critical")
+        .expect("disk-headroom-critical should fire at 4% free");
+    assert_eq!(critical.route, "default");
+    assert_eq!(critical.actions, vec!["log"]);
+    assert_eq!(critical.scope, "host");
+    assert_eq!(critical.comm, "/");
 }

@@ -31,6 +31,7 @@ fn redacted_tillr_strips_container_names_and_non_tillr_comms() {
                 ..Default::default()
             },
         ],
+        disks: Vec::new(),
     }];
     let cg_map = HashMap::from([("111".to_string(), "yolo-project-alpha-private".to_string())]);
 
@@ -76,6 +77,7 @@ fn build_summary_report_populates_schema_and_rates() {
             max_stall_ms: 150,
             ..Default::default()
         }],
+        disks: Vec::new(),
     }];
     let cg_map = HashMap::from([("111".to_string(), "yolo-secret-ws".to_string())]);
     let report = build_summary_report(&records, &cg_map, SummaryMode::RedactedTillr, 5.0);
