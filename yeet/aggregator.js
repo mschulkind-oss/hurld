@@ -7,6 +7,8 @@ export const OP_NAMES = {
   4: "exec",
   5: "fsync",
   6: "btrfs_wlock",
+  7: "cpu_us",
+  8: "ctx_switch",
 };
 
 export function decodeComm(raw) {
@@ -42,6 +44,8 @@ function emptyRow(cgroupId, comm) {
     exec: 0,
     fsync: 0,
     btrfs_wlock: 0,
+    cpu_us: 0,
+    ctx_switch: 0,
     stalls_50ms: 0,
     stall_total_ms: 0,
     max_stall_ms: 0,
@@ -56,7 +60,9 @@ function hotspotScore(r) {
     r.rename * 5 +
     r.create +
     r.exec * 20 +
-    r.fsync * 10
+    r.fsync * 10 +
+    Math.trunc(r.cpu_us / 1000) +
+    Math.trunc(r.ctx_switch / 10)
   );
 }
 
@@ -103,6 +109,8 @@ export class PerfAggregator {
       exec: 0,
       fsync: 0,
       btrfs_wlock: 0,
+      cpu_us: 0,
+      ctx_switch: 0,
       stalls_50ms: 0,
       max_stall_ms: 0,
     };
@@ -115,6 +123,8 @@ export class PerfAggregator {
       totals.exec += row.exec;
       totals.fsync += row.fsync;
       totals.btrfs_wlock += row.btrfs_wlock;
+      totals.cpu_us += row.cpu_us;
+      totals.ctx_switch += row.ctx_switch;
       totals.stalls_50ms += row.stalls_50ms;
       if (row.max_stall_ms > totals.max_stall_ms) {
         totals.max_stall_ms = row.max_stall_ms;

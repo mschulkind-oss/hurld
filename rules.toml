@@ -128,6 +128,24 @@ threshold = 1.0
 consecutive = 3
 severity = "major"
 
+[[rules]]
+id = "cpu-churn-per-comm"
+description = "Sustained multi-core CPU saturation per process"
+metric = "cpu_pct"
+scope = "per_comm"
+threshold = 200.0
+consecutive = 6
+severity = "minor"
+
+[[rules]]
+id = "ctx-switch-storm"
+description = "Sustained high context-switch rate per process"
+metric = "ctx_switch_per_s"
+scope = "per_comm"
+threshold = 50000.0
+consecutive = 3
+severity = "major"
+
 # ------------------------------------------------------------------ Routes
 # Add workload-specific [[routes]] above "default" (first matching route
 # wins). See docs/rules-guide.md for container redaction and exec paging.

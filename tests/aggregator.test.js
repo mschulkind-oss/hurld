@@ -28,5 +28,29 @@ test("PerfAggregator sums counters, tracks stalls, ranks hotspots, and resets on
 
   const empty = agg.flush("2026-12-10T04:20:10Z", 10000, 10);
   assert.equal(empty.totals.unlink, 0);
+  assert.equal(empty.totals.cpu_us, 0);
+  assert.equal(empty.totals.ctx_switch, 0);
   assert.equal(empty.hotspots.length, 0);
+});
+
+test("PerfAggregator decodes cpu_us and ctx_switch and weights them in hotspotScore", () => {
+  const agg = new PerfAggregator();
+  // Pure VFS process: score = 1000
+  agg.addCounter(101n, 1, "cleaner", 1000);
+  // Pure CPU churn process: 20_000_000 us -> trunc(20_000_000 / 1000) = 20_000
+  agg.addCounter(102n, 7, "rustc", 20_000_000);
+  // Context-switch storm process: 500_000 switches -> trunc(500_000 / 10) = 50_000
+  agg.addCounter(103n, 8, "spinner", 500_000);
+
+  const rec = agg.flush("2026-12-10T04:21:00Z", 10000, 10);
+  assert.equal(rec.totals.cpu_us, 20_000_000);
+  assert.equal(rec.totals.ctx_switch, 500_000);
+  assert.deepEqual(
+    rec.hotspots.map((r) => r.comm),
+    ["spinner", "rustc", "cleaner"],
+  );
+  assert.equal(rec.hotspots[0].ctx_switch, 500_000);
+  assert.equal(rec.hotspots[0].cpu_us, 0);
+  assert.equal(rec.hotspots[1].cpu_us, 20_000_000);
+  assert.equal(rec.hotspots[1].ctx_switch, 0);
 });

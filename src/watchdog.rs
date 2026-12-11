@@ -71,6 +71,8 @@ fn metric_value(row: &Hotspot, metric: &str, interval_sec: f64) -> f64 {
         "create_per_s" => row.create as f64 / interval_sec,
         "exec_per_s" => row.exec as f64 / interval_sec,
         "fsync_per_s" => row.fsync as f64 / interval_sec,
+        "cpu_pct" => (row.cpu_us as f64 / 10_000.0) / interval_sec,
+        "ctx_switch_per_s" => row.ctx_switch as f64 / interval_sec,
         "stalls_50ms" => row.stalls_50ms as f64,
         "max_stall_ms" => row.max_stall_ms as f64,
         "stall_total_ms" => row.stall_total_ms as f64,
@@ -315,6 +317,11 @@ impl WatchdogEngine {
                                 btrfs_wlock: Some(h.btrfs_wlock),
                                 stalls_50ms: Some(h.stalls_50ms),
                                 max_stall_ms: Some(h.max_stall_ms),
+                                cpu_pct: Some(
+                                    ((h.cpu_us as f64 / 10_000.0 / interval_sec) * 100.0).round()
+                                        / 100.0,
+                                ),
+                                ctx_switch: Some(h.ctx_switch),
                                 workspaces: None,
                                 ..Default::default()
                             },
@@ -340,6 +347,8 @@ impl WatchdogEngine {
                         agg.exec += h.exec;
                         agg.fsync += h.fsync;
                         agg.btrfs_wlock += h.btrfs_wlock;
+                        agg.cpu_us += h.cpu_us;
+                        agg.ctx_switch += h.ctx_switch;
                         agg.stalls_50ms += h.stalls_50ms;
                         if h.max_stall_ms > agg.max_stall_ms {
                             agg.max_stall_ms = h.max_stall_ms;
@@ -368,6 +377,11 @@ impl WatchdogEngine {
                             btrfs_wlock: Some(agg.btrfs_wlock),
                             stalls_50ms: Some(agg.stalls_50ms),
                             max_stall_ms: Some(agg.max_stall_ms),
+                            cpu_pct: Some(
+                                ((agg.cpu_us as f64 / 10_000.0 / interval_sec) * 100.0).round()
+                                    / 100.0,
+                            ),
+                            ctx_switch: Some(agg.ctx_switch),
                             workspaces: Some(matched_scopes.len()),
                             ..Default::default()
                         },

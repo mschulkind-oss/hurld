@@ -84,6 +84,10 @@ pub struct Hotspot {
     #[serde(default)]
     pub btrfs_wlock: u64,
     #[serde(default)]
+    pub cpu_us: u64,
+    #[serde(default)]
+    pub ctx_switch: u64,
+    #[serde(default)]
     pub stalls_50ms: u64,
     #[serde(default)]
     pub max_stall_ms: u64,
@@ -256,6 +260,10 @@ pub struct AlarmDetails {
     pub stalls_50ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_stall_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx_switch: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspaces: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]

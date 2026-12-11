@@ -86,6 +86,8 @@ pub struct SummaryRow {
     pub btrfs_wlock_per_s: f64,
     pub stalls_50ms: u64,
     pub max_stall_ms: u64,
+    pub cpu_pct: f64,
+    pub ctx_switch_per_s: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -104,6 +106,8 @@ struct AggRow {
     rename: u64,
     exec: u64,
     btrfs_wlock: u64,
+    cpu_us: u64,
+    ctx_switch: u64,
     stalls_50ms: u64,
     max_stall_ms: u64,
 }
@@ -166,6 +170,8 @@ pub fn build_summary_report(
             slot.rename += h.rename;
             slot.exec += h.exec;
             slot.btrfs_wlock += h.btrfs_wlock;
+            slot.cpu_us += h.cpu_us;
+            slot.ctx_switch += h.ctx_switch;
             slot.stalls_50ms += h.stalls_50ms;
             if h.max_stall_ms > slot.max_stall_ms {
                 slot.max_stall_ms = h.max_stall_ms;
@@ -176,7 +182,13 @@ pub fn build_summary_report(
     let mut raw_rows: Vec<((String, String), AggRow)> = agg.into_iter().collect();
     raw_rows.sort_by(|a, b| {
         let score = |v: &AggRow| -> u64 {
-            v.stalls_50ms * 5000 + v.btrfs_wlock * 2 + v.unlink + v.rename * 5 + v.exec * 20
+            v.stalls_50ms * 5000
+                + v.btrfs_wlock * 2
+                + v.unlink
+                + v.rename * 5
+                + v.exec * 20
+                + v.cpu_us / 1000
+                + v.ctx_switch / 10
         };
         score(&b.1).cmp(&score(&a.1)).then_with(|| a.0.cmp(&b.0))
     });
@@ -193,6 +205,8 @@ pub fn build_summary_report(
             btrfs_wlock_per_s: v.btrfs_wlock as f64 / total_sec,
             stalls_50ms: v.stalls_50ms,
             max_stall_ms: v.max_stall_ms,
+            cpu_pct: (v.cpu_us as f64 / 10_000.0) / total_sec,
+            ctx_switch_per_s: v.ctx_switch as f64 / total_sec,
         })
         .collect();
 
@@ -217,8 +231,17 @@ pub fn format_summary_table(report: &SummaryReport) -> String {
             report.mode, report.samples, report.span_sec
         ),
         format!(
-            "{:34} {:16} {:>9} {:>7} {:>7} {:>9} {:>7} {:>7}",
-            "SCOPE", "COMM", "UNLINK/s", "REN/s", "EXEC/s", "WLOCK/s", "STALLS", "MAX_MS"
+            "{:34} {:16} {:>9} {:>7} {:>7} {:>9} {:>7} {:>7} {:>7} {:>9}",
+            "SCOPE",
+            "COMM",
+            "UNLINK/s",
+            "REN/s",
+            "EXEC/s",
+            "WLOCK/s",
+            "STALLS",
+            "MAX_MS",
+            "CPU%",
+            "CSW/s"
         ),
     ];
 
@@ -226,7 +249,7 @@ pub fn format_summary_table(report: &SummaryReport) -> String {
         let lbl_trunc: String = row.scope.chars().take(34).collect();
         let comm_trunc: String = row.comm.chars().take(16).collect();
         lines.push(format!(
-            "{:<34} {:<16} {:>9.1} {:>7.1} {:>7.1} {:>9.1} {:>7} {:>7}",
+            "{:<34} {:<16} {:>9.1} {:>7.1} {:>7.1} {:>9.1} {:>7} {:>7} {:>7.1} {:>9.1}",
             lbl_trunc,
             comm_trunc,
             row.unlink_per_s,
@@ -234,7 +257,9 @@ pub fn format_summary_table(report: &SummaryReport) -> String {
             row.exec_per_s,
             row.btrfs_wlock_per_s,
             row.stalls_50ms,
-            row.max_stall_ms
+            row.max_stall_ms,
+            row.cpu_pct,
+            row.ctx_switch_per_s
         ));
     }
 

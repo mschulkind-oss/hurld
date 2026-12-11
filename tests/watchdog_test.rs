@@ -952,3 +952,121 @@ fn shipped_rules_toml_configures_root_mountpoint_and_disk_rules() {
     assert_eq!(critical.scope, "host");
     assert_eq!(critical.comm, "/");
 }
+
+#[test]
+fn cpu_pct_and_ctx_switch_per_s_fire_in_per_comm_and_comm_group() {
+    let toml_cfg = r#"
+[[rules]]
+id = "cpu-per-comm"
+metric = "cpu_pct"
+scope = "per_comm"
+threshold = 200.0
+consecutive = 1
+severity = "minor"
+
+[[rules]]
+id = "cpu-group"
+metric = "cpu_pct"
+scope = "comm_group"
+comms = ["rustc", "cc1"]
+threshold = 300.0
+consecutive = 1
+severity = "major"
+
+[[rules]]
+id = "csw-per-comm"
+metric = "ctx_switch_per_s"
+scope = "per_comm"
+threshold = 50000.0
+consecutive = 1
+severity = "major"
+
+[[rules]]
+id = "csw-group"
+metric = "ctx_switch_per_s"
+scope = "comm_group"
+comms = ["rustc", "cc1"]
+threshold = 60000.0
+consecutive = 1
+severity = "blocker"
+"#;
+    let td = TempDir::new().unwrap();
+    let cfg_path = td.path().join("rules.toml");
+    fs::write(&cfg_path, toml_cfg).unwrap();
+    let cfg = load_rules(&cfg_path).unwrap();
+    let mut eng = WatchdogEngine::new(cfg, HashMap::new());
+
+    // Deserializing Hotspot with omitted cpu_us/ctx_switch defaults both to 0.
+    let legacy_rec: PerfRecord = serde_json::from_str(
+        r#"{"schema":"hurld/v1","ts":"2026-12-10T04:00:00Z","interval_ms":10000,"hotspots":[{"cgroup_id":"111","comm":"idle"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_rec.hotspots[0].cpu_us, 0);
+    assert_eq!(legacy_rec.hotspots[0].ctx_switch, 0);
+
+    // 10s interval:
+    // rustc: cpu_us = 25_000_000 -> 250.0%, ctx_switch = 550_000 -> 55_000/s
+    // cc1:   cpu_us = 10_000_000 -> 100.0%, ctx_switch = 100_000 -> 10_000/s
+    // group: cpu_us = 35_000_000 -> 350.0%, ctx_switch = 650_000 -> 65_000/s
+    let rec = make_record(
+        "2026-12-10T04:00:10Z",
+        vec![
+            Hotspot {
+                cgroup_id: "111".to_string(),
+                comm: "rustc".to_string(),
+                cpu_us: 25_000_000,
+                ctx_switch: 550_000,
+                ..Default::default()
+            },
+            Hotspot {
+                cgroup_id: "222".to_string(),
+                comm: "cc1".to_string(),
+                cpu_us: 10_000_000,
+                ctx_switch: 100_000,
+                ..Default::default()
+            },
+        ],
+    );
+    let alarms = eng.process_record(&rec);
+    let by_id: HashMap<&str, &AlarmEvent> =
+        alarms.iter().map(|a| (a.rule_id.as_str(), a)).collect();
+
+    assert_eq!(by_id["cpu-per-comm"].comm, "rustc");
+    assert_eq!(by_id["cpu-per-comm"].value, 250.0);
+    assert_eq!(by_id["cpu-per-comm"].details.cpu_pct, Some(250.0));
+    assert_eq!(by_id["cpu-per-comm"].details.ctx_switch, Some(550_000));
+
+    assert_eq!(by_id["cpu-group"].value, 350.0);
+    assert_eq!(by_id["cpu-group"].details.cpu_pct, Some(350.0));
+    assert_eq!(by_id["cpu-group"].details.ctx_switch, Some(650_000));
+
+    assert_eq!(by_id["csw-per-comm"].comm, "rustc");
+    assert_eq!(by_id["csw-per-comm"].value, 55_000.0);
+
+    assert_eq!(by_id["csw-group"].value, 65_000.0);
+}
+
+#[test]
+fn shipped_rules_toml_fires_cpu_churn_and_ctx_switch_storm_in_shadow_mode() {
+    let cfg = load_rules(Path::new("rules.toml")).expect("rules.toml should load");
+    let mut eng = WatchdogEngine::new(cfg, HashMap::new());
+    let hot = vec![Hotspot {
+        cgroup_id: "111".to_string(),
+        comm: "spinner".to_string(),
+        cpu_us: 25_000_000,  // 250% over 10s
+        ctx_switch: 600_000, // 60,000/s over 10s
+        ..Default::default()
+    }];
+
+    let mut fired_rules = Vec::new();
+    for i in 0..6 {
+        let ts = format!("2026-12-10T04:00:{:02}Z", i * 10);
+        for alarm in eng.process_record(&make_record(&ts, hot.clone())) {
+            assert_eq!(alarm.actions, vec!["log".to_string()]);
+            fired_rules.push((i + 1, alarm.rule_id));
+        }
+    }
+
+    assert!(fired_rules.contains(&(3, "ctx-switch-storm".to_string())));
+    assert!(fired_rules.contains(&(6, "cpu-churn-per-comm".to_string())));
+}

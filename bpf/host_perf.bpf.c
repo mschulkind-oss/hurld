@@ -25,6 +25,8 @@ enum perf_op {
 	PERF_OP_EXEC        = 4,
 	PERF_OP_FSYNC       = 5,
 	PERF_OP_BTRFS_WLOCK = 6,
+	PERF_OP_CPU_US      = 7,
+	PERF_OP_CTX_SWITCH  = 8,
 };
 
 struct perf_key {
@@ -47,10 +49,23 @@ const struct perf_stall_event *unused_perf_stall_event __attribute__((unused));
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 16384);
+	__uint(max_entries, 32768);
 	__type(key, struct perf_key);
 	__type(value, u64);
 } perf_counts SEC(".maps");
+
+struct cpu_run_val {
+	u64 start_ns;
+	u32 pid;
+	u32 _pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct cpu_run_val);
+} cpu_run_start SEC(".maps");
 
 struct dstate_val {
 	u64 start_ns;
@@ -69,20 +84,27 @@ struct {
 	__uint(max_entries, 256 * 1024);
 } stall_rb SEC(".maps");
 
-static __always_inline void bump_counter(u32 op)
+static __always_inline void bump_counter_comm(
+	u64 cg_id, u32 op, const char comm[TASK_COMM_LEN], u64 delta)
 {
 	struct perf_key key = {};
-	key.cgroup_id = bpf_get_current_cgroup_id();
+	key.cgroup_id = cg_id;
 	key.op = op;
-	bpf_get_current_comm(&key.comm, sizeof(key.comm));
+	__builtin_memcpy(key.comm, comm, TASK_COMM_LEN);
 
 	u64 *val = bpf_map_lookup_elem(&perf_counts, &key);
 	if (val) {
-		__sync_fetch_and_add(val, 1);
+		__sync_fetch_and_add(val, delta);
 	} else {
-		u64 init = 1;
-		bpf_map_update_elem(&perf_counts, &key, &init, BPF_NOEXIST);
+		bpf_map_update_elem(&perf_counts, &key, &delta, BPF_NOEXIST);
 	}
+}
+
+static __always_inline void bump_counter(u32 op)
+{
+	char comm[TASK_COMM_LEN] = {};
+	bpf_get_current_comm(&comm, sizeof(comm));
+	bump_counter_comm(bpf_get_current_cgroup_id(), op, comm, 1);
 }
 
 SEC("kprobe/vfs_unlink")
@@ -131,10 +153,33 @@ SEC("tracepoint/sched/sched_switch")
 int tp_sched_switch(struct trace_event_raw_sched_switch *ctx)
 {
 	u64 now = bpf_ktime_get_ns();
+	u32 prev_pid = (u32)ctx->prev_pid;
+	u32 next_pid = (u32)ctx->next_pid;
+
+	// Track off-CPU context switches and bounded on-CPU time per (cgroup_id, prev_comm).
+	// current == prev here, so bpf_get_current_cgroup_id() belongs to prev_pid.
+	u32 zero = 0;
+	struct cpu_run_val *run = bpf_map_lookup_elem(&cpu_run_start, &zero);
+	if (run) {
+		if (prev_pid > 0) {
+			u64 cg_id = bpf_get_current_cgroup_id();
+			bump_counter_comm(cg_id, PERF_OP_CTX_SWITCH, ctx->prev_comm, 1);
+			if (run->pid == prev_pid && now > run->start_ns) {
+				u64 delta_ns = now - run->start_ns;
+				if (delta_ns <= 60ULL * 1000000000ULL) {
+					u64 delta_us = delta_ns / 1000ULL;
+					if (delta_us > 0) {
+						bump_counter_comm(cg_id, PERF_OP_CPU_US, ctx->prev_comm, delta_us);
+					}
+				}
+			}
+		}
+		run->pid = next_pid;
+		run->start_ns = now;
+	}
 
 	// Track entering uninterruptible D-state (current == prev, so cgroup_id is prev's).
 	if (ctx->prev_state & TASK_UNINTERRUPTIBLE) {
-		u32 prev_pid = (u32)ctx->prev_pid;
 		if (prev_pid > 0) {
 			struct dstate_val dv = {
 				.start_ns = now,
@@ -145,7 +190,6 @@ int tp_sched_switch(struct trace_event_raw_sched_switch *ctx)
 	}
 
 	// Track waking/resuming from D-state.
-	u32 next_pid = (u32)ctx->next_pid;
 	if (next_pid > 0) {
 		struct dstate_val *dv = bpf_map_lookup_elem(&dstate_start, &next_pid);
 		if (dv) {
