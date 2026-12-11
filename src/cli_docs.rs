@@ -86,6 +86,14 @@ fn command_meta(name: &str) -> (&'static str, &'static [&'static str]) {
                 "hurld doctor --rules rules.toml --state-dir ~/.local/state/hurld",
             ],
         ),
+        "explain" => (
+            "Inspect",
+            &[
+                "hurld explain --json -- summary",
+                "hurld explain --json -- watch --rules rules.toml",
+                "hurld explain -- run --rules rules.toml",
+            ],
+        ),
         "docs" => (
             "Learn more",
             &[

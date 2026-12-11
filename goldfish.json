@@ -1,0 +1,20 @@
+{
+  "discovery_args": ["__schema"],
+  "probes": [
+    {
+      "name": "explain-summary-allow",
+      "args": ["explain", "--json", "--", "summary"],
+      "expect_decision": "allow",
+      "expect_layer": "precondition",
+      "expect_actor": "agent"
+    },
+    {
+      "name": "explain-watch-missing-rules",
+      "args": ["explain", "--json", "--", "watch", "--rules", "/nonexistent/hurld-rules.toml"],
+      "expect_decision": "blocked",
+      "expect_layer": "precondition",
+      "expect_actor": "agent",
+      "allow_non_zero_exit": true
+    }
+  ]
+}

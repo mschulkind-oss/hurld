@@ -18,6 +18,7 @@ use hurld::cgroup::{
 use hurld::cli_docs::{build_docs_json, build_schema_v1, format_docs_index, format_docs_reference};
 use hurld::disk::DiskSampler;
 use hurld::doctor::{DoctorOptions, format_doctor_table, run_doctor};
+use hurld::explain::{evaluate_explain, format_explain_human};
 use hurld::schema::{DiskSample, Hotspot, PerfRecord, SCHEMA_PERF};
 use hurld::signal::{
     DEFAULT_SHUTDOWN_GRACE_MS, SignalEvent, SignalPipe, poll_fds, send_pgid_signal, set_nonblocking,
@@ -113,6 +114,15 @@ enum Commands {
         yeet_bin: PathBuf,
         #[arg(long)]
         state_dir: Option<PathBuf>,
+    },
+    /// Explain whether a command's preconditions are satisfied without executing it
+    Explain {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
     },
     /// Size-bounded rotating NDJSON log sink reading from stdin
     Sink {
@@ -270,6 +280,20 @@ fn cmd_doctor(
         return Ok(ExitCode::SUCCESS);
     }
     Ok(ExitCode::from(report.exit_code))
+}
+
+fn cmd_explain(as_json: bool, command: Vec<String>) -> Result<ExitCode, (u8, String)> {
+    let envelope = evaluate_explain(&command);
+    let out = if as_json {
+        serde_json::to_string(&envelope)
+            .map_err(|e| (1, format!("failed to serialize decision envelope: {e}")))?
+    } else {
+        format_explain_human(&envelope)
+    };
+    if write_stdout_line(&out).map_err(|e| (1, e))? == StdoutWrite::BrokenPipe {
+        return Ok(ExitCode::SUCCESS);
+    }
+    Ok(ExitCode::from(envelope.exit_code()))
 }
 
 fn resolve_alarms_log(cfg: &hurld::schema::RulesConfig) -> PathBuf {
@@ -906,6 +930,19 @@ fn main() -> ExitCode {
                 yeet_bin,
                 state_dir,
             ) {
+                Ok(code) => code,
+                Err((code, msg)) => {
+                    eprintln!("hurld: {msg}");
+                    ExitCode::from(code)
+                }
+            };
+        }
+        Commands::Explain {
+            json,
+            output,
+            command,
+        } => {
+            return match cmd_explain(json || output == OutputFormat::Json, command) {
                 Ok(code) => code,
                 Err((code, msg)) => {
                     eprintln!("hurld: {msg}");

@@ -235,7 +235,7 @@ fn expand_if_tilde(path: PathBuf) -> PathBuf {
     path
 }
 
-fn check_btf(btf_path: &Path) -> DoctorCheck {
+pub fn check_btf(btf_path: &Path) -> DoctorCheck {
     match File::open(btf_path) {
         Ok(_) => DoctorCheck::ok("btf", true, format!("{} readable", btf_path.display())),
         Err(e) => DoctorCheck::problem(
@@ -247,7 +247,11 @@ fn check_btf(btf_path: &Path) -> DoctorCheck {
     }
 }
 
-fn check_yeet(yeet_bin: &Path, path_dirs: &[PathBuf], fallback_bin: Option<&Path>) -> DoctorCheck {
+pub fn check_yeet(
+    yeet_bin: &Path,
+    path_dirs: &[PathBuf],
+    fallback_bin: Option<&Path>,
+) -> DoctorCheck {
     let expanded = expand_if_tilde(yeet_bin.to_path_buf());
     if has_path_separator(&expanded) {
         if is_executable_file(&expanded) {
@@ -297,7 +301,7 @@ fn check_yeetd(path_dirs: &[PathBuf], sockets: &[PathBuf]) -> DoctorCheck {
     )
 }
 
-fn check_rules(rules: Option<&Path>) -> DoctorCheck {
+pub fn check_rules(rules: Option<&Path>) -> DoctorCheck {
     let rules_path = rules
         .map(|p| expand_if_tilde(p.to_path_buf()))
         .unwrap_or_else(default_rules_path);

@@ -24,9 +24,25 @@ systemctl --user enable --now hurld.service
 
 ```bash
 hurld summary --window-min 10 --mode host
+hurld summary --window-min 10 --mode redacted-tillr --json
 ```
 
-Use `--mode redacted-tillr` to replace container names with opaque workspace buckets (`ws-1`, `ws-2`, ...).
+Use `--mode redacted-tillr` to replace container names with opaque workspace buckets (`ws-1`, `ws-2`, ...), and `--json` (or `--output json`) for machine-readable `hurld-summary/v1` output.
+
+### Inspect prerequisites, preflight checks, and command docs
+
+```bash
+hurld doctor
+hurld doctor --json
+hurld explain --json -- watch --rules rules.toml
+hurld docs
+hurld docs --reference
+hurld docs --output json
+```
+
+- `hurld doctor` checks required (`btf`, `yeet`, `rules`, `state_dir`) and optional (`yeetd`, `clang`, `bpftool`) capabilities without creating files or directories, exiting `0` when all required checks pass and `4` when any required check fails.
+- `hurld explain [--json] -- <command...>` evaluates a command's preconditions without executing it or writing any files, emitting a strict Goldfish `DecisionEnvelope` JSON object (`schema_version: 1`, exiting `0` on `allow` and `4` on `blocked`).
+- `hurld docs` prints a task-grouped command index, `--reference` prints generated flag documentation, and `--output json` (or `--json`) emits the machine-readable command tree.
 
 ### Run the collector + watchdog together
 
@@ -64,6 +80,7 @@ yeet run -T yeet/deep_probe.js -- --cgroup-path /sys/fs/cgroup/... --duration-ms
 ```bash
 just check      # format, lint (clippy), and run Rust + JS unit tests
 just check-ci   # read-only fmt/clippy + unit tests (used in CI and pre-commit)
+just check-cli  # verify Goldfish Level 3 CLI conformance using goldfish.json
 make bpf        # compile eBPF objects on a Linux host with clang + bpftool
 make check-load # verify compiled BPF passes kernel verifier via yeet
 ```

@@ -2,7 +2,7 @@
 title: "Upgrade hurld CLI to Goldfish Level 3 and add zero-side-effect hurld doctor"
 status: accepted
 stage: DECIDED
-next: "Implement hurld explain and goldfish.json Level 3 verification"
+next: "Complete — all M2 Goldfish Level 3 CLI, doctor, and explain items built"
 tags: [design, cli, goldfish, doctor, ergonomics]
 vantage:
   status-chip: true
@@ -10,7 +10,7 @@ vantage:
 
 # Upgrade hurld CLI to Goldfish Level 3 and add zero-side-effect hurld doctor
 
-**Status:** 2026-12-11. Partially built: curated `--help`, `hurld docs`/`__schema`, and `hurld summary --json` landed in `edd9bac`; zero-side-effect `hurld doctor` (`hurld-doctor/v1`, exit `4` on required failure) landed in `1c187c0`; `hurld explain`, `goldfish.json`, and `just check-cli` remain unbuilt. Evidence verified at `5357fa5`.
+**Status:** 2026-12-11. Built: curated `--help`, `hurld docs`/`__schema`, and `hurld summary --json` landed in `edd9bac`; zero-side-effect `hurld doctor` (`hurld-doctor/v1`, exit `4` on required failure) landed in `1c187c0`; read-only `hurld explain` (`DecisionEnvelope`, exit `0`/`4`), repository-root `goldfish.json`, `just check-cli`, and `README.md` documentation are built in this change.
 
 > **In short.** Give `hurld` a self-teaching, machine-inspectable command-line surface that passes Goldfish (the black-box CLI conformance runner) at Level 3 with `--good-citizen` hygiene: a curated `--help` with runnable examples, live-generated `hurld docs` and `__schema` discovery, structured `--json` output on `summary` and a new zero-side-effect `hurld doctor` capability check, and a read-only `hurld explain` preflight emitting a strict `DecisionEnvelope` (a structured JSON record separating what blocked a command from who acts next) verified by `goldfish.json`.
 
@@ -46,12 +46,12 @@ Four principles govern every trade-off below:
 
 ## 2. What exists today
 
-As of `5357fa5` (after `edd9bac` landed discovery and `summary --json` and `1c187c0` landed `hurld doctor`), [src/main.rs](../../src/main.rs#L32-L136) defines `ROOT_AFTER_HELP`, `struct Cli`, and `enum Commands` with seven subcommands (`Run`, `Watch`, `Summary`, `Doctor`, `Sink`, `Docs`, and hidden `Schema`):
+As of this change (after `edd9bac` landed discovery and `summary --json` and `1c187c0` landed `hurld doctor`), [src/main.rs](../../src/main.rs) defines `ROOT_AFTER_HELP`, `struct Cli`, and `enum Commands` with eight subcommands (`Run`, `Watch`, `Summary`, `Doctor`, `Explain`, `Sink`, `Docs`, and hidden `Schema`):
 
 - **Curated `--help` and discovery verbs (built in `edd9bac`):** `Cli` sets `after_help = ROOT_AFTER_HELP` ([src/main.rs](../../src/main.rs#L32-L53)) with an `Examples:` block and pointers to `hurld docs` and `hurld docs --output json`; `cli_color_choice()` ([src/main.rs](../../src/main.rs#L179)) disables ANSI escapes when stdout/stderr is non-TTY or `NO_COLOR` is set. [src/cli_docs.rs](../../src/cli_docs.rs) drives `hurld docs`, `hurld docs --reference`, `hurld docs --output json` / `--json`, and hidden `hurld __schema` (`#[command(name = "__schema", hide = true)]`) directly from `Cli::command()`.
 - **Typed `hurld summary --json` (built in `edd9bac`):** [src/summary.rs](../../src/summary.rs#L79-L115) defines typed structs `SummaryRow` (`#L79-L91`) and `SummaryReport` (`#L93-L101`, `schema: "hurld-summary/v1"`) plus `build_summary_report`; `Commands::Summary` in [src/main.rs](../../src/main.rs#L92-L103) exposes `--json` and `--output` (`table|json`).
 - **Zero-side-effect `hurld doctor` (built in `1c187c0`):** [src/doctor.rs](../../src/doctor.rs) implements `DOCTOR_SCHEMA` (`"hurld-doctor/v1"`, `#L12`), `evaluate_doctor` (`#L124-L151`, returning exit code `0` or `4`), and read-only `is_writable_path` (`#L156-L183`, checking `libc::access(W_OK | X_OK)` without creating files or directories), wired to `Commands::Doctor` in [src/main.rs](../../src/main.rs#L105-L116) and tested in [tests/doctor_test.rs](../../tests/doctor_test.rs).
-- **No `explain`, `goldfish.json`, or `just check-cli` yet:** Read-only `hurld explain` emitting strict Level 3 `DecisionEnvelope` JSON (exit `0`/`4`), repository-root `goldfish.json` Level 3 probes, and the `just check-cli` recipe remain unbuilt.
+- **Read-only `hurld explain`, `goldfish.json`, and `just check-cli` (built):** [src/explain.rs](../../src/explain.rs) implements `DecisionEnvelope` (`schema_version: 1`) and `evaluate_explain_with_env` (exit `0` on `allow`, `4` on `blocked`), wired to `Commands::Explain` in [src/main.rs](../../src/main.rs) and tested in [tests/explain_test.rs](../../tests/explain_test.rs). Repository-root [goldfish.json](../../goldfish.json) configures `discovery_args: ["__schema"]` and deterministic Level 3 probes (`explain-summary-allow`, `explain-watch-missing-rules`), gated by `just check-cli` in [Justfile](../../Justfile) and documented in [README.md](../../README.md).
 - **Pre-implementation Goldfish baseline (2026-12-10, commit `413c01d`, `goldfish 0.2.0-dev`):**
   - `goldfish check <debug-hurld> --level 1 --output json` passed `5/5` (`l1-help-usage`, `l1-help-no-ansi`, `l1-help-no-side-effects`, `l1-help-examples`, `l1-unknown-subcommand-nonzero`), although `hurld --help` then omitted an explicit `Examples:` block and `hurld docs` pointer.
   - `goldfish check <debug-hurld> --level 2 --good-citizen --output json` **failed** `l2-discovery-json` (all four probes — `__schema`, `docs --output json`, `docs --json`, and `--schema` — exited `2`) and warned on `gc-doctor-json` (`doctor --json` and `doctor --output json` both exited `2`), while passing `gc-readonly-cache-home`.
@@ -207,11 +207,11 @@ Because Goldfish `0.2.0-dev` decodes Level 3 probe stdout strictly as a `Decisio
 
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
-| D1 | **Designer:** Standardize CLI exit codes across `hurld`: `0` success, `1` runtime fault, `2` usage/parse error, and `4` precondition/health refusal (`doctor` and `explain`), disabling ANSI escapes when piped or `NO_COLOR` is set. | 2026-12-10 | [§3.1](#31-curated-front-door---help-clean-pipes-and-exit-codes) | Partial (`edd9bac`, `1c187c0`; exit `4` landed in `doctor`, pending `explain`) |
+| D1 | **Designer:** Standardize CLI exit codes across `hurld`: `0` success, `1` runtime fault, `2` usage/parse error, and `4` precondition/health refusal (`doctor` and `explain`), disabling ANSI escapes when piped or `NO_COLOR` is set. | 2026-12-10 | [§3.1](#31-curated-front-door---help-clean-pipes-and-exit-codes) | Yes (`edd9bac`, `1c187c0`, `explain`) |
 | D2 | **Designer:** Derive `hurld docs`, `hurld docs --reference`, `hurld docs --output json`, and hidden `hurld __schema` (CLI Schema v1 with `schemaVersion: 1`, `name`, `version`, `commands`) from `Cli::command()` via `clap::CommandFactory`. | 2026-12-10 | [§3.2](#32-machine-readable-discovery-hurld-docs-and-hurld-__schema) | Yes (`edd9bac`) |
 | D3 | **Designer:** Refactor `src/summary.rs` around a typed `SummaryReport` (`hurld-summary/v1`) that projects both the existing human table and `hurld summary --json`, emitting an empty-rows JSON object (exit `0`) when no records fall in the window. | 2026-12-10 | [§3.3](#33-machine-readable-hurld-summary---json) | Yes (`edd9bac`) |
 | D4 | **Designer:** Implement zero-side-effect `hurld doctor` checking required (`btf`, `yeet`, `rules`, `state_dir`) and optional (`yeetd`, `clang`, `bpftool`) capabilities using `access(2)` ancestor checks for `state_dir` without creating files or directories, emitting `hurld-doctor/v1` JSON with exit `0` (healthy) or `4` (required check failed). | 2026-12-10 | [§3.4](#34-zero-side-effect-hurld-doctor) | Yes (`1c187c0`) |
-| D5 | **Designer:** Add read-only `hurld explain [--json] -- <command...>` emitting a strict Goldfish `DecisionEnvelope` (separate from `doctor --json` because Goldfish rejects unknown fields) and ship deterministic Level 3 probes in `goldfish.json`. | 2026-12-10 | [§3.5](#35-read-only-hurld-explain-and-level-3-goldfishjson-verification) | No |
+| D5 | **Designer:** Add read-only `hurld explain [--json] -- <command...>` emitting a strict Goldfish `DecisionEnvelope` (separate from `doctor --json` because Goldfish rejects unknown fields) and ship deterministic Level 3 probes in `goldfish.json`. | 2026-12-10 | [§3.5](#35-read-only-hurld-explain-and-level-3-goldfishjson-verification) | Yes (`src/explain.rs`, `goldfish.json`, `just check-cli`) |
 
 ## 8. Build Items
 

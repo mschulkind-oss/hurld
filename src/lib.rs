@@ -2,6 +2,7 @@ pub mod cgroup;
 pub mod cli_docs;
 pub mod disk;
 pub mod doctor;
+pub mod explain;
 pub mod schema;
 pub mod signal;
 pub mod sink;

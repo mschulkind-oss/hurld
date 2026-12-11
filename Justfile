@@ -24,6 +24,10 @@ test:
     cargo test
     node --test tests/*.test.js
 
+check-cli:
+    cargo build
+    goldfish check ./target/debug/hurld --level 3 --probes goldfish.json --good-citizen
+
 build:
     make bpf
     cargo build --release
