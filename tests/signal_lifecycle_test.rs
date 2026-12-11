@@ -404,12 +404,12 @@ fn sighup_invalid_toml_keeps_previous_rules() {
     send_signal(child.id(), "-HUP");
     let stderr = wait_for_file_contains(
         &stderr_path,
-        "hurld: SIGHUP reload failed for",
+        "keeping previous rules",
         Duration::from_secs(2),
     );
     assert!(
-        stderr.contains("keeping previous rules"),
-        "expected keeping previous rules in stderr: {stderr}"
+        stderr.contains("hurld: SIGHUP reload failed for"),
+        "expected SIGHUP reload failed prefix in stderr: {stderr}"
     );
 
     fs::write(&proceed_flag, "go").unwrap();
