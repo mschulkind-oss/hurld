@@ -119,6 +119,7 @@ fn summary_aggregates_sorts_and_renders_cpu_and_ctx_switch_columns() {
                 ..Default::default()
             },
         ],
+        disks: vec![],
     }];
     let cg_map = HashMap::from([
         ("111".to_string(), "ws-a".to_string()),

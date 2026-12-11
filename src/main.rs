@@ -1002,7 +1002,7 @@ severity = "blocker"
         let out_lock = Arc::new(Mutex::new(()));
         let broken_pipe = Arc::new(AtomicBool::new(false));
         let mut active_probe = None;
-        let mut last_cg_refresh = Instant::now();
+        let mut cg_policy = CgroupRefreshPolicy::new(Instant::now());
 
         let raw_line = b"{\"schema\":\"hurld/v1\",\"ts\":\"2026-12-10T04:00:00Z\",\"interval_ms\":10000,\"hotspots\":[]}\n";
 
@@ -1017,7 +1017,7 @@ severity = "blocker"
             &out_lock,
             &broken_pipe,
             &mut active_probe,
-            &mut last_cg_refresh,
+            &mut cg_policy,
             &[],
             |_| {
                 sampler_calls += 1;
@@ -1037,7 +1037,7 @@ severity = "blocker"
             &out_lock,
             &broken_pipe,
             &mut active_probe,
-            &mut last_cg_refresh,
+            &mut cg_policy,
             &mountpoints,
             |mp| {
                 assert_eq!(mp, &["/"]);
