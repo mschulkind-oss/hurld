@@ -216,6 +216,55 @@ Processes can saturate multiple CPU cores or thrash the scheduler with tens of t
 - **c5:** [rules.toml](../../rules.toml) includes shadow-mode default rules `cpu-churn-per-comm` (`cpu_pct >= 200.0`, `consecutive = 6`) and `ctx-switch-storm` (`ctx_switch_per_s >= 50000.0`, `consecutive = 3`).
 - **c6:** JS and Rust unit tests verify `cpu_us`/`ctx_switch` aggregation, hotspot ranking, watchdog rule firing (`per_comm` and `comm_group`), and `hurld summary` output, and `just check` passes.
 
+
+1. 💬 **OQ-OC2289870317262775043: QUESTION: How should the drain break the `build` <-> `design` post-gate review loop on `item-m4-cpu-churn-tracking` when the post-gate reviewer flags `docs/design/disk-cpu-churn-and-exec-routing.md` as stale against the unlanded candidate commit (`470c716` / `a8550c5`), while the design seat cannot mark D3 built on trunk (`c3c6c0c`) ahead of landing and the build item's `paths` (`bpf/,yeet/,src/,rules.toml,tests/`) excludes `docs/`?**
+
+   <!-- vantage: question id=OQ-OC2289870317262775043 -->
+
+   <!-- tillr-owner-question item="item-m4-cpu-churn-tracking" run="run-item-m4-cpu-churn-tracking-a4-n1" question="OQ-OC2289870317262775043" -->
+
+   Report from run `run-item-m4-cpu-churn-tracking-a4-n1`, 2026-12-11:
+
+   > # run report
+   > 
+   > backend: agy
+   > model: unknown
+   > route: unknown
+   > effort: unknown
+   > session: 2c5ebb79-3c9a-4302-99e4-4377cb6a9ae5
+   > exit code: 0
+   > started: unknown
+   > finished: unknown
+   > stream lines: 1
+   > events: 1
+   > unparseable lines: 0
+   > tokens: 310542
+   > cost usd: unknown
+   > rate limit kind: unknown
+   > fraction: unknown
+   > status: unknown
+   > reset: unknown
+   > complete: yes
+   > result: blocked
+   > 
+   > ---
+   > OBSTACLE: owner
+   > QUESTION: How should the drain break the `build` <-> `design` post-gate review loop on `item-m4-cpu-churn-tracking` when the post-gate reviewer flags `docs/design/disk-cpu-churn-and-exec-routing.md` as stale against the unlanded candidate commit (`470c716` / `a8550c5`), while the design seat cannot mark D3 built on trunk (`c3c6c0c`) ahead of landing and the build item's `paths` (`bpf/,yeet/,src/,rules.toml,tests/`) excludes `docs/`?
+   > 
+   > Evidence:
+   > - This is the second identical cycle: `run-item-m4-cpu-churn-tracking-a2-n1` already answered the same three post-gate review objections from `a1-n2` (citing unlanded commit `dfd388e`) with `NEXT-ACTOR: build`, and `a3-n1` rebuilt the item (`470c716` / `a8550c5`) and hit the exact same three objections (`falsified-search-claim` on §2 and `stale-built-status` on Status and Decision Ledger row D3).
+   > - Verified directly on `HEAD` (`c3c6c0c`, equal to `main`): `bpf/host_perf.bpf.c`, `yeet/aggregator.js`, `src/schema.rs`, `src/watchdog.rs`, `src/summary.rs`, and `rules.toml` contain none of `PERF_OP_CPU_US`, `PERF_OP_CTX_SWITCH`, `cpu_run_start`, `cpu_us`, `ctx_switch`, `cpu_pct`, `ctx_switch_per_s`, `CPU%`, `CSW/s`, `cpu-churn-per-comm`, or `ctx-switch-storm`; neither `src/disk.rs` nor `docs/recipes/exec-agent-routing.md` exists.
+   > - Because early document landing forbids marking unbuilt work as built or citing branch-only commits on trunk, and editing `<!-- tillr: item ... -->` directives is forbidden in this run, returning `NEXT-ACTOR: build` again would repeat the same loop.
+   > 
+   > ## Options
+   > 
+   > 1. Waive or fix the post-gate design-doc staleness check for the item's own unlanded slice so `item-m4-cpu-churn-tracking` lands on trunk first, then reconcile `docs/design/disk-cpu-churn-and-exec-routing.md` on trunk afterward (matching commits `b1d6cab` and `e12ff72`).
+   > 2. Update the `<!-- tillr: item id="item-m4-cpu-churn-tracking" ... -->` directive to include `docs/design/disk-cpu-churn-and-exec-routing.md` in `paths` so the build seat updates §2, Status, and Decision Ledger row D3 in the same candidate commit as the implementation.
+   > 
+
+   **Answer:**
+   > _(empty — fill in when decided)_
+
 ### Add documented exec agent-alert routing recipe for hurld alarms
 
 The watchdog already supports piping `hurld-alarm/v1` JSON to an external command via `actions = ["exec"]`, but operators wiring alarms into an agent or ticketing bridge currently have to reverse-engineer the payload fields, redaction behavior, timeout safety, and local testing flow from source code. Publishing a standalone routing recipe makes external agent integration copy-pasteable and safe by default.
