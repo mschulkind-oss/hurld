@@ -2,7 +2,7 @@
 title: "Upgrade hurld CLI to Goldfish Level 3 and add zero-side-effect hurld doctor"
 status: accepted
 stage: DECIDED
-next: "Implement curated help, docs/__schema, summary --json, hurld doctor, explain, and goldfish.json verification"
+next: "Implement hurld doctor, explain, and goldfish.json verification"
 tags: [design, cli, goldfish, doctor, ergonomics]
 vantage:
   status-chip: true
@@ -10,11 +10,11 @@ vantage:
 
 # Upgrade hurld CLI to Goldfish Level 3 and add zero-side-effect hurld doctor
 
-**Status:** 2026-12-10. Nothing built. Evidence verified at `413c01d`.
+**Status:** 2026-12-11. Partially built: curated `--help`, `hurld docs`/`__schema`, and `hurld summary --json` landed in `edd9bac`; `hurld doctor`, `hurld explain`, and `goldfish.json` remain unbuilt. Evidence verified at `f63ce0f`.
 
 > **In short.** Give `hurld` a self-teaching, machine-inspectable command-line surface that passes Goldfish (the black-box CLI conformance runner) at Level 3 with `--good-citizen` hygiene: a curated `--help` with runnable examples, live-generated `hurld docs` and `__schema` discovery, structured `--json` output on `summary` and a new zero-side-effect `hurld doctor` capability check, and a read-only `hurld explain` preflight emitting a strict `DecisionEnvelope` (a structured JSON record separating what blocked a command from who acts next) verified by `goldfish.json`.
 
-**Why it matters.** Today a human or coding agent picking up `hurld` cold gets only `clap`'s bare subcommand list with no examples, cannot inspect the command tree as JSON, cannot parse `hurld summary` without scraping a fixed-width table, and has no read-only way to diagnose missing host prerequisites (Linux BTF, `yeet`, `rules.toml`, or state directory permissions) before starting the daemon.
+**Why it matters.** Prior to this effort, a human or coding agent picking up `hurld` cold got only `clap`'s bare subcommand list with no examples, could not inspect the command tree as JSON, and could not parse `hurld summary` without scraping a fixed-width table; with discovery and `summary --json` now landed (`edd9bac`), operators still lack a read-only way to diagnose missing host prerequisites (Linux BTF, `yeet`, `rules.toml`, or state directory permissions) or preflight commands before starting the daemon.
 
 **The shape.** One `clap` command tree drives curated `--help`, `hurld docs [--output json | --reference]`, and hidden `hurld __schema`; typed report structs (`SummaryReport`, `DoctorReport`, and `DecisionEnvelope`) project identically to human tables, JSON stdout, and structured exit codes (`0`, `1`, `2`, `4`); and `goldfish.json` mechanically gates conformance.
 
@@ -46,13 +46,13 @@ Four principles govern every trade-off below:
 
 ## 2. What exists today
 
-The current CLI in [src/main.rs](../../src/main.rs#L23-L86) defines `struct Cli` and `enum Commands` with four subcommands (`Run`, `Sink`, `Watch`, `Summary`) and plain `clap` derive attributes:
+As of `f63ce0f` (after `edd9bac` landed the first slice of this design), [src/main.rs](../../src/main.rs#L30-L120) defines `ROOT_AFTER_HELP`, `struct Cli`, and `enum Commands` with six subcommands (`Run`, `Watch`, `Summary`, `Sink`, `Docs`, and hidden `Schema`):
 
-- **Bare `--help` and no discovery verbs:** `Cli` sets only `name`, `version`, and `about`, with no `Examples:` section, no pointer to `hurld docs`, no `docs` subcommand, and no `__schema` surface.
-- **Table-only `hurld summary`:** `summarize` in [src/summary.rs](../../src/summary.rs#L86-L181) returns a pre-formatted `String` table (or `"No hurld records in window."`) directly with no typed intermediate struct and no `--json` flag.
-- **No `doctor` or `explain` preflight:** Operators must manually check `/sys/kernel/btf/vmlinux`, `clang`, `bpftool`, `yeet`, `rules.toml`, and `~/.local/state/hurld` permissions, or wait for `hurld run` to fail at startup.
-- **Baseline Goldfish measurement (2026-12-10, commit `413c01d`, `goldfish 0.2.0-dev`):**
-  - `goldfish check <debug-hurld> --level 1 --output json` passed `5/5` (`l1-help-usage`, `l1-help-no-ansi`, `l1-help-no-side-effects`, `l1-help-examples`, `l1-unknown-subcommand-nonzero`), although `hurld --help` still omits an explicit `Examples:` block and `hurld docs` pointer.
+- **Curated `--help` and discovery verbs (built in `edd9bac`):** `Cli` sets `after_help = ROOT_AFTER_HELP` ([src/main.rs](../../src/main.rs#L30-L50)) with an `Examples:` block and pointers to `hurld docs` and `hurld docs --output json`; `cli_color_choice()` ([src/main.rs](../../src/main.rs#L163-L170)) disables ANSI escapes when stdout/stderr is non-TTY or `NO_COLOR` is set. [src/cli_docs.rs](../../src/cli_docs.rs) drives `hurld docs`, `hurld docs --reference`, `hurld docs --output json` / `--json`, and hidden `hurld __schema` (`#[command(name = "__schema", hide = true)]`) directly from `Cli::command()`.
+- **Typed `hurld summary --json` (built in `edd9bac`):** [src/summary.rs](../../src/summary.rs#L79-L250) defines typed structs `SummaryRow` (`#L79-L89`) and `SummaryReport` (`#L91-L99`, `schema: "hurld-summary/v1"`), `build_summary_report` (`#L111-L207`), `format_summary_table` (`#L209-L242`), and `summarize` (`#L244-L250`); `Commands::Summary` in [src/main.rs](../../src/main.rs#L89-L100) exposes `--json` and `--output` (`table|json`).
+- **No `doctor`, `explain`, or `goldfish.json` yet:** Operators still must manually check `/sys/kernel/btf/vmlinux`, `clang`, `bpftool`, `yeet`, `rules.toml`, and `~/.local/state/hurld` permissions, or wait for `hurld run` to fail at startup; exit code `4` (precondition refusal) and Level 3 `DecisionEnvelope` probes are not yet implemented.
+- **Pre-implementation Goldfish baseline (2026-12-10, commit `413c01d`, `goldfish 0.2.0-dev`):**
+  - `goldfish check <debug-hurld> --level 1 --output json` passed `5/5` (`l1-help-usage`, `l1-help-no-ansi`, `l1-help-no-side-effects`, `l1-help-examples`, `l1-unknown-subcommand-nonzero`), although `hurld --help` then omitted an explicit `Examples:` block and `hurld docs` pointer.
   - `goldfish check <debug-hurld> --level 2 --good-citizen --output json` **failed** `l2-discovery-json` (all four probes — `__schema`, `docs --output json`, `docs --json`, and `--schema` — exited `2`) and warned on `gc-doctor-json` (`doctor --json` and `doctor --output json` both exited `2`), while passing `gc-readonly-cache-home`.
 
 ## 3. Proposed design
@@ -206,9 +206,9 @@ Because Goldfish `0.2.0-dev` decodes Level 3 probe stdout strictly as a `Decisio
 
 | ID | Ruling / Decision | Date | Settled in | Built |
 | :--- | :--- | :--- | :--- | :--- |
-| D1 | **Designer:** Standardize CLI exit codes across `hurld`: `0` success, `1` runtime fault, `2` usage/parse error, and `4` precondition/health refusal (`doctor` and `explain`), disabling ANSI escapes when piped or `NO_COLOR` is set. | 2026-12-10 | [§3.1](#31-curated-front-door---help-clean-pipes-and-exit-codes) | No |
-| D2 | **Designer:** Derive `hurld docs`, `hurld docs --reference`, `hurld docs --output json`, and hidden `hurld __schema` (CLI Schema v1 with `schemaVersion: 1`, `name`, `version`, `commands`) from `Cli::command()` via `clap::CommandFactory`. | 2026-12-10 | [§3.2](#32-machine-readable-discovery-hurld-docs-and-hurld-__schema) | No |
-| D3 | **Designer:** Refactor `src/summary.rs` around a typed `SummaryReport` (`hurld-summary/v1`) that projects both the existing human table and `hurld summary --json`, emitting an empty-rows JSON object (exit `0`) when no records fall in the window. | 2026-12-10 | [§3.3](#33-machine-readable-hurld-summary---json) | No |
+| D1 | **Designer:** Standardize CLI exit codes across `hurld`: `0` success, `1` runtime fault, `2` usage/parse error, and `4` precondition/health refusal (`doctor` and `explain`), disabling ANSI escapes when piped or `NO_COLOR` is set. | 2026-12-10 | [§3.1](#31-curated-front-door---help-clean-pipes-and-exit-codes) | Partial (`edd9bac`; exit `4` pending `doctor`/`explain`) |
+| D2 | **Designer:** Derive `hurld docs`, `hurld docs --reference`, `hurld docs --output json`, and hidden `hurld __schema` (CLI Schema v1 with `schemaVersion: 1`, `name`, `version`, `commands`) from `Cli::command()` via `clap::CommandFactory`. | 2026-12-10 | [§3.2](#32-machine-readable-discovery-hurld-docs-and-hurld-__schema) | Yes (`edd9bac`) |
+| D3 | **Designer:** Refactor `src/summary.rs` around a typed `SummaryReport` (`hurld-summary/v1`) that projects both the existing human table and `hurld summary --json`, emitting an empty-rows JSON object (exit `0`) when no records fall in the window. | 2026-12-10 | [§3.3](#33-machine-readable-hurld-summary---json) | Yes (`edd9bac`) |
 | D4 | **Designer:** Implement zero-side-effect `hurld doctor` checking required (`btf`, `yeet`, `rules`, `state_dir`) and optional (`yeetd`, `clang`, `bpftool`) capabilities using `access(2)` ancestor checks for `state_dir` without creating files or directories, emitting `hurld-doctor/v1` JSON with exit `0` (healthy) or `4` (required check failed). | 2026-12-10 | [§3.4](#34-zero-side-effect-hurld-doctor) | No |
 | D5 | **Designer:** Add read-only `hurld explain [--json] -- <command...>` emitting a strict Goldfish `DecisionEnvelope` (separate from `doctor --json` because Goldfish rejects unknown fields) and ship deterministic Level 3 probes in `goldfish.json`. | 2026-12-10 | [§3.5](#35-read-only-hurld-explain-and-level-3-goldfishjson-verification) | No |
 
