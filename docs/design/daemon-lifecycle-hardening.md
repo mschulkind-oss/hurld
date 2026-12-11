@@ -222,3 +222,53 @@ Both the live runner and the log follower currently spawn `podman ps` and walk t
 - **c3:** If an unknown `cgroup_id` remains absent from `cg_map` after a refresh, it is recorded in a bounded unresolved set (cap 1024) and retries back off exponentially (`5 s -> 10 s -> 20 s -> 40 s -> 60 s`) rather than spinning every 5 s; resolving at least one previously unknown ID resets both steady-state (`60 s`) and unknown (`5 s`) intervals.
 - **c4:** Both `hurld run` and `hurld watch --follow` consult `CgroupRefreshPolicy` before `engine.process_record(&rec)` (and on idle ticks in `watch --follow`) instead of the unconditional 60-second check.
 - **c5:** Deterministic unit tests verify all state transitions without sleeping or spawning `podman`, and `just check` passes.
+
+
+1. 💬 **OQ-OC32286869617404365: QUESTION: How should the deadlock on `item-m3-cgroup-refresh-backoff` be broken when the post-gate review rejects the build candidate for `docs/design/daemon-lifecycle-hardening.md` still stating D5 is unbuilt on trunk (`1fcbd83`), while the build item is scoped to `paths="src/,tests/"` and the design seat is forbidden from marking unlanded code as built on trunk or editing the `tillr: item` directive?**
+
+   <!-- vantage: question id=OQ-OC32286869617404365 -->
+
+   <!-- tillr-owner-question item="item-m3-cgroup-refresh-backoff" run="run-item-m3-cgroup-refresh-backoff-a7-n1" question="OQ-OC32286869617404365" -->
+
+   Report from run `run-item-m3-cgroup-refresh-backoff-a7-n1`, 2026-12-11:
+
+   > # run report
+   > 
+   > backend: agy
+   > model: unknown
+   > route: unknown
+   > effort: unknown
+   > session: 26835f44-bf5b-4f84-951a-8c2ccb746abc
+   > exit code: 0
+   > started: unknown
+   > finished: unknown
+   > stream lines: 1
+   > events: 1
+   > unparseable lines: 0
+   > tokens: 226152
+   > cost usd: unknown
+   > rate limit kind: unknown
+   > fraction: unknown
+   > status: unknown
+   > reset: unknown
+   > complete: yes
+   > result: blocked
+   > 
+   > ---
+   > OBSTACLE: owner
+   > QUESTION: How should the deadlock on `item-m3-cgroup-refresh-backoff` be broken when the post-gate review rejects the build candidate for `docs/design/daemon-lifecycle-hardening.md` still stating D5 is unbuilt on trunk (`1fcbd83`), while the build item is scoped to `paths="src/,tests/"` and the design seat is forbidden from marking unlanded code as built on trunk or editing the `tillr: item` directive?
+   > 
+   > Evidence on trunk (`1fcbd83`):
+   > - `src/cgroup.rs` (lines 1–113) does not define `CgroupRefreshPolicy`.
+   > - `src/main.rs` still contains `last_cg_refresh.elapsed() > Duration::from_secs(60)` at lines 405–408 (`cmd_watch`) and lines 430–433 (`process_yeet_line`), with no `maybe_refresh_cgroups`.
+   > - Commit `1e09d19` (`feat(cgroup): add exponential backoff refresh policy`) cited in `conflict.json` is not on trunk (`1fcbd83`); it is the unlanded candidate from build run `run-item-m3-cgroup-refresh-backoff-a6-n1`, repeating the exact same refusal that occurred on `f53bbab` in `run-item-m3-cgroup-refresh-backoff-a4-n1`.
+   > - Returning `NEXT-ACTOR: build` (as `run-item-m3-cgroup-refresh-backoff-a5-n1` already did) loops back into the same post-gate review refusal, because the build item (`paths="src/,tests/"`) cannot edit `docs/design/daemon-lifecycle-hardening.md`, while the design seat lands on trunk ahead of the code and cannot mark D5 as built or edit the `<!-- tillr: item ... -->` directive.
+   > 
+   > ### Options
+   > 
+   > 1. Land `item-m3-cgroup-refresh-backoff` (`paths="src/,tests/"`) by waiving or fixing the post-gate review check that compares trunk's `docs/design/daemon-lifecycle-hardening.md` against the unlanded candidate branch, and reconcile `docs/design/daemon-lifecycle-hardening.md` (marking D5 `Built: Yes` and updating frontmatter/§2) after the code lands on trunk, matching how `e12ff72` reconciled D1–D4 after `f63ce0f` and `63c07ef`.
+   > 2. Expand the `tillr: item` directive for `item-m3-cgroup-refresh-backoff` in `docs/design/daemon-lifecycle-hardening.md` to include `docs/design/daemon-lifecycle-hardening.md` in `paths` so the build worker can update the design doc's built status in the same commit as the implementation.
+   > 
+
+   **Answer:**
+   > _(empty — fill in when decided)_
