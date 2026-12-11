@@ -254,3 +254,261 @@ fn watch_follow_exits_cleanly_on_sigterm_while_waiting_and_tailing() {
         Some(0)
     );
 }
+
+fn wait_for_lines(path: &Path, count: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(content) = fs::read_to_string(path)
+            && content.lines().count() >= count
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for {count} lines in {}", path.display());
+}
+
+fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(content) = fs::read_to_string(path)
+            && content.contains(needle)
+        {
+            return content;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let actual = fs::read_to_string(path).unwrap_or_default();
+    panic!(
+        "timed out waiting for {:?} in {}; got:\n{}",
+        needle,
+        path.display(),
+        actual
+    );
+}
+
+fn write_rules_to(rules_path: &Path, alarms_path: &Path, threshold: f64) {
+    fs::write(
+        rules_path,
+        format!(
+            "[defaults]\ncooldown_sec = 0.0\nalarms_log = \"{}\"\n\n[[rules]]\nid = \"wlock\"\nmetric = \"btrfs_wlock_per_s\"\nscope = \"per_comm\"\nthreshold = {threshold}\nconsecutive = 3\nseverity = \"major\"\n\n[[routes]]\nname = \"default\"\nactions = [\"log\"]\n",
+            alarms_path.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn sighup_reloads_valid_rules_and_preserves_streak() {
+    let td = TempDir::new().unwrap();
+    let rules = td.path().join("rules.toml");
+    let alarms_a = td.path().join("alarms_a.ndjson");
+    let alarms_b = td.path().join("alarms_b.ndjson");
+    write_rules_to(&rules, &alarms_a, 1.0);
+
+    let metrics = td.path().join("metrics.ndjson");
+    let proceed_flag = td.path().join("proceed.flag");
+    let stderr_path = td.path().join("hurld.stderr");
+
+    let mock_yeet = write_exec_script(
+        td.path(),
+        "mock-yeet-hup.sh",
+        &format!(
+            "printf '{{\"schema\":\"hurld/v1\",\"ts\":\"2026-12-10T04:00:00Z\",\"interval_ms\":10000,\"hotspots\":[{{\"cgroup_id\":\"111\",\"comm\":\"worker\",\"btrfs_wlock\":200000}}]}}\\n'\n\
+             printf '{{\"schema\":\"hurld/v1\",\"ts\":\"2026-12-10T04:00:10Z\",\"interval_ms\":10000,\"hotspots\":[{{\"cgroup_id\":\"111\",\"comm\":\"worker\",\"btrfs_wlock\":200000}}]}}\\n'\n\
+             while [ ! -f \"{}\" ]; do sleep 0.02; done\n\
+             printf '{{\"schema\":\"hurld/v1\",\"ts\":\"2026-12-10T04:00:20Z\",\"interval_ms\":10000,\"hotspots\":[{{\"cgroup_id\":\"111\",\"comm\":\"worker\",\"btrfs_wlock\":200000}}]}}\\n'\n\
+             sleep 60",
+            proceed_flag.display()
+        ),
+    );
+
+    let stderr_file = fs::File::create(&stderr_path).unwrap();
+    let mut child = Command::new(hurld_bin())
+        .args(["run", "--yeet-bin"])
+        .arg(&mock_yeet)
+        .args(["--output"])
+        .arg(&metrics)
+        .args(["--rules"])
+        .arg(&rules)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .unwrap();
+
+    wait_for_lines(&metrics, 2, Duration::from_secs(3));
+
+    write_rules_to(&rules, &alarms_b, 5000.0);
+    send_signal(child.id(), "-HUP");
+    let stderr = wait_for_file_contains(
+        &stderr_path,
+        "hurld: reloaded rules from",
+        Duration::from_secs(2),
+    );
+    assert!(
+        stderr.contains("retained_streaks=1"),
+        "expected retained_streaks=1 in stderr: {stderr}"
+    );
+
+    fs::write(&proceed_flag, "go").unwrap();
+    wait_for_file(&alarms_b, Duration::from_secs(2));
+    assert!(!alarms_a.exists());
+
+    send_signal(child.id(), "-TERM");
+    assert_eq!(
+        wait_exit(&mut child, Duration::from_secs(3)).code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn sighup_invalid_toml_keeps_previous_rules() {
+    let td = TempDir::new().unwrap();
+    let rules = td.path().join("rules.toml");
+    let alarms_a = td.path().join("alarms_a.ndjson");
+    write_rules_to(&rules, &alarms_a, 1.0);
+
+    let metrics = td.path().join("metrics.ndjson");
+    let proceed_flag = td.path().join("proceed.flag");
+    let stderr_path = td.path().join("hurld.stderr");
+
+    let mock_yeet = write_exec_script(
+        td.path(),
+        "mock-yeet-hup-invalid.sh",
+        &format!(
+            "printf '{{\"schema\":\"hurld/v1\",\"ts\":\"2026-12-10T04:00:00Z\",\"interval_ms\":10000,\"hotspots\":[{{\"cgroup_id\":\"111\",\"comm\":\"worker\",\"btrfs_wlock\":200000}}]}}\\n'\n\
+             printf '{{\"schema\":\"hurld/v1\",\"ts\":\"2026-12-10T04:00:10Z\",\"interval_ms\":10000,\"hotspots\":[{{\"cgroup_id\":\"111\",\"comm\":\"worker\",\"btrfs_wlock\":200000}}]}}\\n'\n\
+             while [ ! -f \"{}\" ]; do sleep 0.02; done\n\
+             printf '{{\"schema\":\"hurld/v1\",\"ts\":\"2026-12-10T04:00:20Z\",\"interval_ms\":10000,\"hotspots\":[{{\"cgroup_id\":\"111\",\"comm\":\"worker\",\"btrfs_wlock\":200000}}]}}\\n'\n\
+             sleep 60",
+            proceed_flag.display()
+        ),
+    );
+
+    let stderr_file = fs::File::create(&stderr_path).unwrap();
+    let mut child = Command::new(hurld_bin())
+        .args(["run", "--yeet-bin"])
+        .arg(&mock_yeet)
+        .args(["--output"])
+        .arg(&metrics)
+        .args(["--rules"])
+        .arg(&rules)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .unwrap();
+
+    wait_for_lines(&metrics, 2, Duration::from_secs(3));
+
+    fs::write(&rules, "this is not valid toml [[[").unwrap();
+    send_signal(child.id(), "-HUP");
+    let stderr = wait_for_file_contains(
+        &stderr_path,
+        "hurld: SIGHUP reload failed for",
+        Duration::from_secs(2),
+    );
+    assert!(
+        stderr.contains("keeping previous rules"),
+        "expected keeping previous rules in stderr: {stderr}"
+    );
+
+    fs::write(&proceed_flag, "go").unwrap();
+    wait_for_file(&alarms_a, Duration::from_secs(2));
+
+    send_signal(child.id(), "-TERM");
+    assert_eq!(
+        wait_exit(&mut child, Duration::from_secs(3)).code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn sighup_reloads_watch_follow_and_updates_alarms_log() {
+    use std::io::Write;
+
+    let td = TempDir::new().unwrap();
+    let rules = td.path().join("rules.toml");
+    let alarms_a = td.path().join("alarms_a.ndjson");
+    let alarms_b = td.path().join("alarms_b.ndjson");
+    fs::write(
+        &rules,
+        format!(
+            "[defaults]\ncooldown_sec = 0.0\nalarms_log = \"{}\"\n\n[[rules]]\nid = \"warmup\"\nmetric = \"max_stall_ms\"\nscope = \"per_comm\"\nthreshold = 1.0\nconsecutive = 1\nseverity = \"minor\"\n\n[[rules]]\nid = \"wlock\"\nmetric = \"btrfs_wlock_per_s\"\nscope = \"per_comm\"\nthreshold = 1.0\nconsecutive = 3\nseverity = \"major\"\n\n[[routes]]\nname = \"default\"\nactions = [\"log\"]\n",
+            alarms_a.display()
+        ),
+    )
+    .unwrap();
+
+    let metrics = td.path().join("metrics.ndjson");
+    fs::write(&metrics, "").unwrap();
+    let stderr_path = td.path().join("watch.stderr");
+    let stderr_file = fs::File::create(&stderr_path).unwrap();
+
+    let mut child = Command::new(hurld_bin())
+        .args(["watch", "--follow", "--input"])
+        .arg(&metrics)
+        .args(["--rules"])
+        .arg(&rules)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if fs::read_to_string(&alarms_a)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+        {
+            break;
+        }
+        let mut f = fs::OpenOptions::new().append(true).open(&metrics).unwrap();
+        writeln!(
+            f,
+            "{{\"schema\":\"hurld/v1\",\"ts\":\"2026-12-10T03:59:50Z\",\"interval_ms\":10000,\"hotspots\":[{{\"cgroup_id\":\"111\",\"comm\":\"warmup\",\"max_stall_ms\":100}}]}}"
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+    wait_for_lines(&alarms_a, 1, Duration::from_secs(2));
+    let baseline_alarms = fs::read_to_string(&alarms_a).unwrap().lines().count();
+
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&metrics).unwrap();
+        writeln!(
+            f,
+            "{{\"schema\":\"hurld/v1\",\"ts\":\"2026-12-10T04:00:00Z\",\"interval_ms\":10000,\"hotspots\":[{{\"cgroup_id\":\"111\",\"comm\":\"worker\",\"btrfs_wlock\":200000}}]}}"
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{{\"schema\":\"hurld/v1\",\"ts\":\"2026-12-10T04:00:10Z\",\"interval_ms\":10000,\"hotspots\":[{{\"cgroup_id\":\"111\",\"comm\":\"worker\",\"btrfs_wlock\":200000,\"max_stall_ms\":100}}]}}"
+        )
+        .unwrap();
+    }
+    wait_for_lines(&alarms_a, baseline_alarms + 1, Duration::from_secs(2));
+
+    write_rules_to(&rules, &alarms_b, 5000.0);
+    send_signal(child.id(), "-HUP");
+    wait_for_file_contains(
+        &stderr_path,
+        "hurld: reloaded rules from",
+        Duration::from_secs(2),
+    );
+
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&metrics).unwrap();
+        writeln!(
+            f,
+            "{{\"schema\":\"hurld/v1\",\"ts\":\"2026-12-10T04:00:20Z\",\"interval_ms\":10000,\"hotspots\":[{{\"cgroup_id\":\"111\",\"comm\":\"worker\",\"btrfs_wlock\":200000}}]}}"
+        )
+        .unwrap();
+    }
+    wait_for_file(&alarms_b, Duration::from_secs(2));
+
+    send_signal(child.id(), "-TERM");
+    assert_eq!(
+        wait_exit(&mut child, Duration::from_secs(2)).code(),
+        Some(0)
+    );
+}

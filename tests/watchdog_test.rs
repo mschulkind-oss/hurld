@@ -581,3 +581,90 @@ echo '{"schema":"hurld-deep-probe/v1","redacted":false,"target":{"cgroup_path":"
     assert_eq!(dp["redacted"], true);
     assert_eq!(dp["total_samples"], 42);
 }
+
+#[test]
+fn reload_config_preserves_streaks_cooldowns_and_redaction_and_prunes_removed() {
+    let cg = HashMap::from([
+        ("111".to_string(), "container-secret-a".to_string()),
+        ("222".to_string(), "container-secret-b".to_string()),
+    ]);
+    let mut cfg = test_cfg();
+    cfg.rules[0].consecutive = 3; // wlock-storm (per_comm)
+    let mut early = cfg.rules[0].clone();
+    early.id = "wlock-early".to_string();
+    early.consecutive = 1;
+    cfg.rules.push(early);
+    let mut eng = WatchdogEngine::new(cfg.clone(), cg);
+
+    let hot_both = vec![
+        Hotspot {
+            cgroup_id: "222".to_string(),
+            comm: "worker".to_string(),
+            btrfs_wlock: 200_000,
+            ..Default::default()
+        },
+        Hotspot {
+            cgroup_id: "111".to_string(),
+            comm: "worker".to_string(),
+            btrfs_wlock: 200_000,
+            ..Default::default()
+        },
+    ];
+    // Tick 1: wlock-early fires for "222" (ws-1) and "111" (ws-2), setting last_fired + redaction
+    let fired1 = eng.process_record(&make_record("2026-12-10T04:00:00Z", hot_both));
+    assert_eq!(fired1.len(), 2);
+    assert_eq!(fired1[0].scope, "ws-1");
+    assert_eq!(fired1[1].scope, "ws-2");
+
+    let hot_111 = vec![Hotspot {
+        cgroup_id: "111".to_string(),
+        comm: "worker".to_string(),
+        btrfs_wlock: 200_000,
+        ..Default::default()
+    }];
+    // Tick 2: wlock-storm streak=2, container-budget fires (streak=2), wlock-early in 600s cooldown
+    let fired2 = eng.process_record(&make_record("2026-12-10T04:00:10Z", hot_111.clone()));
+    assert_eq!(fired2.len(), 1);
+    assert_eq!(fired2[0].rule_id, "container-budget");
+
+    // Reload: keep wlock-storm + wlock-early, remove container-budget
+    let mut new_cfg = cfg.clone();
+    new_cfg.rules[0].threshold = 5_000.0;
+    new_cfg.rules.retain(|r| r.id != "container-budget");
+    let summary = eng.reload_config(new_cfg);
+    assert_eq!(summary.rules_loaded, 2);
+    assert_eq!(summary.routes_loaded, 2);
+    assert_eq!(summary.retained_streaks, 2);
+    assert_eq!(summary.pruned_streaks, 1);
+
+    // Tick 3: wlock-storm hits consecutive=3 and retains ws-2 redaction; wlock-early still in cooldown
+    let fired3 = eng.process_record(&make_record("2026-12-10T04:00:20Z", hot_111));
+    assert_eq!(fired3.len(), 1);
+    assert_eq!(fired3[0].rule_id, "wlock-storm");
+    assert_eq!(fired3[0].scope, "ws-2");
+}
+
+#[test]
+fn reload_config_prunes_removed_and_handles_empty_rules() {
+    let mut cfg = test_cfg();
+    cfg.rules[0].consecutive = 3;
+    let mut eng = WatchdogEngine::new(cfg.clone(), HashMap::new());
+    let hot = vec![Hotspot {
+        cgroup_id: "111".to_string(),
+        comm: "worker".to_string(),
+        btrfs_wlock: 200_000,
+        ..Default::default()
+    }];
+    eng.process_record(&make_record("2026-12-10T04:00:00Z", hot.clone()));
+
+    let mut empty_cfg = cfg;
+    empty_cfg.rules.clear();
+    let summary = eng.reload_config(empty_cfg);
+    assert_eq!(summary.rules_loaded, 0);
+    assert_eq!(summary.retained_streaks, 0);
+    assert!(summary.pruned_streaks >= 1);
+    assert!(
+        eng.process_record(&make_record("2026-12-10T04:00:10Z", hot))
+            .is_empty()
+    );
+}

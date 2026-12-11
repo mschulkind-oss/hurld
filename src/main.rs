@@ -233,15 +233,54 @@ fn cmd_schema() -> CmdResult {
     Ok(())
 }
 
-fn poll_watch_shutdown(sig_pipe: &SignalPipe) -> Option<&'static str> {
-    for ev in sig_pipe.drain_events() {
-        match ev {
-            SignalEvent::Term => return Some("SIGTERM"),
-            SignalEvent::Int => return Some("SIGINT"),
-            SignalEvent::Hup => {}
+fn resolve_alarms_log(cfg: &hurld::schema::RulesConfig) -> PathBuf {
+    if cfg.defaults.alarms_log.is_empty() {
+        default_alarms_log()
+    } else {
+        expand_tilde(&cfg.defaults.alarms_log)
+    }
+}
+
+fn reload_rules_from_path(
+    rules_path: &Path,
+    engine: &mut WatchdogEngine,
+    runner: &mut DeepProbeRunner,
+    alarms_log: &mut PathBuf,
+) {
+    match load_rules(rules_path) {
+        Ok(cfg) => {
+            let next_alarms_log = resolve_alarms_log(&cfg);
+            let next_defaults = cfg.defaults.clone();
+            let summary = engine.reload_config(cfg);
+            runner.set_defaults(next_defaults);
+            *alarms_log = next_alarms_log;
+            eprintln!(
+                "hurld: reloaded rules from {} (rules={}, routes={}, retained_streaks={})",
+                rules_path.display(),
+                summary.rules_loaded,
+                summary.routes_loaded,
+                summary.retained_streaks
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "hurld: SIGHUP reload failed for {}: {e}; keeping previous rules",
+                rules_path.display()
+            );
         }
     }
-    None
+}
+
+fn poll_watch_signals(sig_pipe: &SignalPipe) -> (Option<&'static str>, bool) {
+    let mut hup = false;
+    for ev in sig_pipe.drain_events() {
+        match ev {
+            SignalEvent::Term => return (Some("SIGTERM"), false),
+            SignalEvent::Int => return (Some("SIGINT"), false),
+            SignalEvent::Hup => hup = true,
+        }
+    }
+    (None, hup)
 }
 
 fn cmd_watch(
@@ -256,11 +295,7 @@ fn cmd_watch(
     let rules_path = rules.unwrap_or_else(default_rules_path);
     let cfg = load_rules(&rules_path)
         .map_err(|e| format!("failed to load rules from {}: {e}", rules_path.display()))?;
-    let alarms_log = if cfg.defaults.alarms_log.is_empty() {
-        default_alarms_log()
-    } else {
-        expand_tilde(&cfg.defaults.alarms_log)
-    };
+    let mut alarms_log = resolve_alarms_log(&cfg);
     let sig_pipe = if follow {
         Some(SignalPipe::new().map_err(|e| format!("failed to install signal handler: {e}"))?)
     } else {
@@ -268,7 +303,7 @@ fn cmd_watch(
     };
 
     let dp_script = deep_probe_script.unwrap_or_else(default_deep_probe_script);
-    let runner = DeepProbeRunner::new(yeet_bin, dp_script, cfg.defaults.clone());
+    let mut runner = DeepProbeRunner::new(yeet_bin, dp_script, cfg.defaults.clone());
     let mut engine = WatchdogEngine::new(cfg, build_cgroup_map());
 
     if !follow {
@@ -292,9 +327,13 @@ fn cmd_watch(
     let sig_pipe = sig_pipe.expect("signal pipe initialized for follow mode");
 
     while !input_path.exists() {
-        if let Some(sig_name) = poll_watch_shutdown(&sig_pipe) {
+        let (sig, hup) = poll_watch_signals(&sig_pipe);
+        if let Some(sig_name) = sig {
             eprintln!("hurld: received {sig_name}, stopping watch");
             return Ok(());
+        }
+        if hup {
+            reload_rules_from_path(&rules_path, &mut engine, &mut runner, &mut alarms_log);
         }
         let _ = poll_fds(&[sig_pipe.read_fd()], 1_000).map_err(|e| format!("poll error: {e}"))?;
     }
@@ -305,12 +344,16 @@ fn cmd_watch(
     let mut tailer = LogTailer::new(&input_path, true);
     let mut last_cg_refresh = Instant::now();
     loop {
-        if let Some(sig_name) = poll_watch_shutdown(&sig_pipe) {
+        let (sig, hup) = poll_watch_signals(&sig_pipe);
+        if let Some(sig_name) = sig {
             eprintln!("hurld: received {sig_name}, stopping watch");
             if let Some(h) = active_probe.take() {
                 let _ = h.join();
             }
             return Ok(());
+        }
+        if hup {
+            reload_rules_from_path(&rules_path, &mut engine, &mut runner, &mut alarms_log);
         }
         if broken_pipe.load(Ordering::SeqCst) {
             return Ok(());
@@ -348,12 +391,16 @@ fn cmd_watch(
             Ok(None) => {
                 let _ =
                     poll_fds(&[sig_pipe.read_fd()], 500).map_err(|e| format!("poll error: {e}"))?;
-                if let Some(sig_name) = poll_watch_shutdown(&sig_pipe) {
+                let (sig, hup) = poll_watch_signals(&sig_pipe);
+                if let Some(sig_name) = sig {
                     eprintln!("hurld: received {sig_name}, stopping watch");
                     if let Some(h) = active_probe.take() {
                         let _ = h.join();
                     }
                     return Ok(());
+                }
+                if hup {
+                    reload_rules_from_path(&rules_path, &mut engine, &mut runner, &mut alarms_log);
                 }
                 if last_cg_refresh.elapsed() > Duration::from_secs(60) {
                     engine.set_cg_map(build_cgroup_map());
@@ -463,14 +510,10 @@ fn cmd_run(
 
     let cfg = load_rules(&rules_path)
         .map_err(|e| format!("failed to load rules from {}: {e}", rules_path.display()))?;
-    let alarms_log = if cfg.defaults.alarms_log.is_empty() {
-        default_alarms_log()
-    } else {
-        expand_tilde(&cfg.defaults.alarms_log)
-    };
+    let mut alarms_log = resolve_alarms_log(&cfg);
     let sig_pipe =
         SignalPipe::new().map_err(|e| format!("failed to install signal handler: {e}"))?;
-    let runner = DeepProbeRunner::new(yeet_bin.clone(), dp_script, cfg.defaults.clone());
+    let mut runner = DeepProbeRunner::new(yeet_bin.clone(), dp_script, cfg.defaults.clone());
     let mut engine = WatchdogEngine::new(cfg, build_cgroup_map());
     let mut sink = RotatingSink::new(&output_path, max_bytes)
         .map_err(|e| format!("failed to open sink {}: {e}", output_path.display()))?;
@@ -551,6 +594,7 @@ fn cmd_run(
         let ready = poll_fds(&[stdout_fd, sig_pipe.read_fd()], timeout_ms)
             .map_err(|e| format!("poll error: {e}"))?;
 
+        let mut hup_requested = false;
         for ev in sig_pipe.drain_events() {
             match ev {
                 SignalEvent::Term | SignalEvent::Int => {
@@ -575,8 +619,13 @@ fn cmd_run(
                         escalated_sigkill = true;
                     }
                 }
-                SignalEvent::Hup => {}
+                SignalEvent::Hup => {
+                    hup_requested = true;
+                }
             }
+        }
+        if hup_requested && !shutdown_requested {
+            reload_rules_from_path(&rules_path, &mut engine, &mut runner, &mut alarms_log);
         }
 
         if !escalated_sigkill && shutdown_deadline.is_some_and(|d| Instant::now() >= d) {

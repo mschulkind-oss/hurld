@@ -5,6 +5,7 @@ After=yeetd.service
 [Service]
 Type=simple
 ExecStart=@BIN_DIR@/hurld run --yeet-bin "@YEET_BIN@" --script "@INSTALL_DIR@/yeet/main.js" --interval-ms 10000 --top 25 --output "@STATE_DIR@/metrics.ndjson" --rules "@INSTALL_DIR@/rules.toml"
+ExecReload=/bin/kill -HUP $MAINPID
 StandardOutput=journal
 StandardError=journal
 Restart=on-failure

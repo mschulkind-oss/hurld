@@ -87,6 +87,15 @@ fn is_positive_cgroup_id(id: &str) -> bool {
     !id.is_empty() && id != "0" && id.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Summary of a live `WatchdogEngine::reload_config` transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReloadSummary {
+    pub rules_loaded: usize,
+    pub routes_loaded: usize,
+    pub retained_streaks: usize,
+    pub pruned_streaks: usize,
+}
+
 /// Stateful sustained-window alarm evaluator with cooldown deduplication.
 pub struct WatchdogEngine {
     rules: Vec<crate::schema::RuleConfig>,
@@ -113,6 +122,28 @@ impl WatchdogEngine {
 
     pub fn set_cg_map(&mut self, cg_map: HashMap<String, String>) {
         self.cg_map = cg_map;
+    }
+
+    /// Atomically replace rules, routes, and default cooldown while preserving
+    /// surviving rule streaks/cooldowns and all redacted workspace buckets.
+    pub fn reload_config(&mut self, cfg: RulesConfig) -> ReloadSummary {
+        let new_rule_ids: HashSet<String> = cfg.rules.iter().map(|r| r.id.clone()).collect();
+        let before_streaks = self.streaks.len();
+        self.streaks
+            .retain(|(rule_id, _, _), _| new_rule_ids.contains(rule_id));
+        let retained_streaks = self.streaks.len();
+        let pruned_streaks = before_streaks.saturating_sub(retained_streaks);
+        self.last_fired
+            .retain(|(rule_id, _, _), _| new_rule_ids.contains(rule_id));
+        self.rules = cfg.rules;
+        self.routes = cfg.routes;
+        self.default_cooldown = cfg.defaults.cooldown_sec;
+        ReloadSummary {
+            rules_loaded: self.rules.len(),
+            routes_loaded: self.routes.len(),
+            retained_streaks,
+            pruned_streaks,
+        }
     }
 
     fn scope_label(&self, cg_id: &str) -> String {
@@ -420,7 +451,7 @@ impl Drop for InFlightGuard {
 pub struct DeepProbeRunner {
     yeet_bin: PathBuf,
     script_path: PathBuf,
-    defaults: DefaultsConfig,
+    defaults: Arc<Mutex<DefaultsConfig>>,
     in_flight: Arc<AtomicBool>,
 }
 
@@ -429,9 +460,14 @@ impl DeepProbeRunner {
         Self {
             yeet_bin,
             script_path,
-            defaults,
+            defaults: Arc::new(Mutex::new(defaults)),
             in_flight: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn set_defaults(&mut self, defaults: DefaultsConfig) {
+        let mut guard = self.defaults.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = defaults;
     }
 
     fn try_acquire(&self) -> Option<InFlightGuard> {
@@ -447,13 +483,17 @@ impl DeepProbeRunner {
         target_cgroup_id: Option<&str>,
         redact: bool,
     ) -> Result<serde_json::Value, String> {
-        let duration_ms = duration_override
-            .unwrap_or(self.defaults.deep_probe_duration_ms)
-            .max(100);
-        let freq = self.defaults.deep_probe_freq.max(1);
-        let top = self.defaults.deep_probe_top.max(1);
-        let timeout_ms = self
+        let defaults = self
             .defaults
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let duration_ms = duration_override
+            .unwrap_or(defaults.deep_probe_duration_ms)
+            .max(100);
+        let freq = defaults.deep_probe_freq.max(1);
+        let top = defaults.deep_probe_top.max(1);
+        let timeout_ms = defaults
             .deep_probe_timeout_ms
             .max(duration_ms.saturating_add(2000));
 
