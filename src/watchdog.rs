@@ -120,6 +120,10 @@ impl WatchdogEngine {
         }
     }
 
+    pub fn cg_map(&self) -> &HashMap<String, String> {
+        &self.cg_map
+    }
+
     pub fn set_cg_map(&mut self, cg_map: HashMap<String, String>) {
         self.cg_map = cg_map;
     }

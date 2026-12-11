@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use hurld::cgroup::{
-    build_cgroup_map, default_alarms_log, default_deep_probe_script, default_metrics_log,
-    default_rules_path, default_yeet_script, expand_tilde,
+    CgroupRefreshPolicy, build_cgroup_map, default_alarms_log, default_deep_probe_script,
+    default_metrics_log, default_rules_path, default_yeet_script, expand_tilde,
 };
 use hurld::cli_docs::{build_docs_json, build_schema_v1, format_docs_index, format_docs_reference};
 use hurld::doctor::{DoctorOptions, format_doctor_table, run_doctor};
-use hurld::schema::PerfRecord;
+use hurld::schema::{Hotspot, PerfRecord};
 use hurld::signal::{
     DEFAULT_SHUTDOWN_GRACE_MS, SignalEvent, SignalPipe, poll_fds, send_pgid_signal, set_nonblocking,
 };
@@ -380,7 +380,7 @@ fn cmd_watch(
     let broken_pipe = Arc::new(AtomicBool::new(false));
     let mut active_probe: Option<JoinHandle<()>> = None;
     let mut tailer = LogTailer::new(&input_path, true);
-    let mut last_cg_refresh = Instant::now();
+    let mut cg_policy = CgroupRefreshPolicy::new(Instant::now());
     loop {
         let (sig, hup) = poll_watch_signals(&sig_pipe);
         if let Some(sig_name) = sig {
@@ -405,6 +405,7 @@ fn cmd_watch(
                 let Ok(rec) = serde_json::from_str::<PerfRecord>(trimmed) else {
                     continue;
                 };
+                maybe_refresh_cgroups(&mut cg_policy, &mut engine, &rec.hotspots, Instant::now());
                 for triggered in engine.process_record_with_context(&rec) {
                     if active_probe.as_ref().is_some_and(|h| h.is_finished())
                         && let Some(h) = active_probe.take()
@@ -440,13 +441,23 @@ fn cmd_watch(
                 if hup {
                     reload_rules_from_path(&rules_path, &mut engine, &mut runner, &mut alarms_log);
                 }
-                if last_cg_refresh.elapsed() > Duration::from_secs(60) {
-                    engine.set_cg_map(build_cgroup_map());
-                    last_cg_refresh = Instant::now();
-                }
+                maybe_refresh_cgroups(&mut cg_policy, &mut engine, &[], Instant::now());
             }
             Err(e) => return Err(format!("tail error: {e}")),
         }
+    }
+}
+
+fn maybe_refresh_cgroups(
+    policy: &mut CgroupRefreshPolicy,
+    engine: &mut WatchdogEngine,
+    hotspots: &[Hotspot],
+    now: Instant,
+) {
+    if policy.should_refresh(hotspots, engine.cg_map(), now) {
+        let new_map = build_cgroup_map();
+        policy.record_refresh(hotspots, &new_map, now);
+        engine.set_cg_map(new_map);
     }
 }
 
@@ -460,21 +471,17 @@ fn process_yeet_line(
     out_lock: &Arc<Mutex<()>>,
     broken_pipe: &Arc<AtomicBool>,
     active_probe: &mut Option<JoinHandle<()>>,
-    last_cg_refresh: &mut Instant,
+    cg_policy: &mut CgroupRefreshPolicy,
 ) -> Result<(), String> {
     sink.write_line(line)
         .map_err(|e| format!("sink write error: {e}"))?;
-
-    if last_cg_refresh.elapsed() > Duration::from_secs(60) {
-        engine.set_cg_map(build_cgroup_map());
-        *last_cg_refresh = Instant::now();
-    }
 
     if let Ok(text) = std::str::from_utf8(line) {
         let trimmed = text.trim();
         if trimmed.starts_with('{')
             && let Ok(rec) = serde_json::from_str::<PerfRecord>(trimmed)
         {
+            maybe_refresh_cgroups(cg_policy, engine, &rec.hotspots, Instant::now());
             for triggered in engine.process_record_with_context(&rec) {
                 if active_probe.as_ref().is_some_and(|h| h.is_finished())
                     && let Some(h) = active_probe.take()
@@ -581,7 +588,7 @@ fn cmd_run(
 
     let mut line_buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
-    let mut last_cg_refresh = Instant::now();
+    let mut cg_policy = CgroupRefreshPolicy::new(Instant::now());
     let out_lock = Arc::new(Mutex::new(()));
     let broken_pipe = Arc::new(AtomicBool::new(false));
     let mut active_probe: Option<JoinHandle<()>> = None;
@@ -694,7 +701,7 @@ fn cmd_run(
                                 &out_lock,
                                 &broken_pipe,
                                 &mut active_probe,
-                                &mut last_cg_refresh,
+                                &mut cg_policy,
                             )?;
                             if broken_pipe.load(Ordering::SeqCst) {
                                 break;
@@ -725,7 +732,7 @@ fn cmd_run(
             &out_lock,
             &broken_pipe,
             &mut active_probe,
-            &mut last_cg_refresh,
+            &mut cg_policy,
         )?;
     }
 
