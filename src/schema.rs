@@ -121,6 +121,8 @@ pub struct DefaultsConfig {
     pub deep_probe_timeout_ms: u64,
     #[serde(default)]
     pub mountpoints: Vec<String>,
+    #[serde(default)]
+    pub watch_dirs: Vec<String>,
 }
 
 impl Default for DefaultsConfig {
@@ -133,6 +135,7 @@ impl Default for DefaultsConfig {
             deep_probe_top: default_deep_probe_top(),
             deep_probe_timeout_ms: default_deep_probe_timeout_ms(),
             mountpoints: Vec::new(),
+            watch_dirs: Vec::new(),
         }
     }
 }

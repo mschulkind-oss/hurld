@@ -16,7 +16,10 @@ use hurld::cgroup::{
     default_metrics_log, default_rules_path, default_yeet_script, expand_tilde,
 };
 use hurld::cli_docs::{build_docs_json, build_schema_v1, format_docs_index, format_docs_reference};
-use hurld::disk::DiskSampler;
+use hurld::disk::{
+    DEFAULT_DISK_MAX_DEPTH, DEFAULT_DISK_MAX_ENTRIES, DEFAULT_DISK_TOP, DiskReport, DiskSampler,
+    SCHEMA_DISK, format_disk_table, scan_watch_roots,
+};
 use hurld::doctor::{DoctorOptions, format_doctor_table, run_doctor};
 use hurld::explain::{evaluate_explain, format_explain_human};
 use hurld::schema::{DiskSample, Hotspot, PerfRecord, SCHEMA_PERF};
@@ -97,6 +100,34 @@ enum Commands {
         window_min: f64,
         #[arg(long, value_enum, default_value_t = CliSummaryMode::Host)]
         mode: CliSummaryMode,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+    },
+    /// Report mountpoint headroom and top per-directory disk usage (read-only)
+    Disk {
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        #[arg(long = "mounts")]
+        mounts: Vec<String>,
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        #[arg(long, default_value_t = DEFAULT_DISK_TOP)]
+        top: usize,
+        #[arg(long, default_value_t = DEFAULT_DISK_MAX_ENTRIES)]
+        max_entries: u64,
+        #[arg(long, default_value_t = DEFAULT_DISK_MAX_DEPTH)]
+        max_depth: usize,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+    },
+    /// Print canonical hurld data, state, log, and asset paths (read-only)
+    Paths {
+        #[arg(long)]
+        rules: Option<PathBuf>,
         #[arg(long)]
         json: bool,
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
@@ -231,6 +262,107 @@ fn cmd_summary(
             .map_err(|e| (1, format!("failed to serialize summary: {e}")))?
     } else {
         format_summary_table(&report)
+    };
+    write_stdout_line(&out).map_err(|e| (1, e))?;
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct PathsReport {
+    schema: &'static str,
+    data_dir: String,
+    state_dir: String,
+    metrics_log: String,
+    alarms_log: String,
+    rules_path: String,
+    yeet_script: String,
+    deep_probe_script: String,
+}
+
+fn cmd_paths(rules: Option<PathBuf>, as_json: bool) -> CmdResult {
+    let metrics_log = default_metrics_log();
+    let alarms_log = default_alarms_log();
+    let state_dir = metrics_log
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| expand_tilde("~/.local/state/hurld"));
+    let rules_path = rules.unwrap_or_else(default_rules_path);
+    let data_dir = rules_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| expand_tilde("~/.local/share/hurld"));
+    let report = PathsReport {
+        schema: "hurld-paths/v1",
+        data_dir: data_dir.display().to_string(),
+        state_dir: state_dir.display().to_string(),
+        metrics_log: metrics_log.display().to_string(),
+        alarms_log: alarms_log.display().to_string(),
+        rules_path: rules_path.display().to_string(),
+        yeet_script: default_yeet_script().display().to_string(),
+        deep_probe_script: default_deep_probe_script().display().to_string(),
+    };
+    let out = if as_json {
+        serde_json::to_string(&report)
+            .map_err(|e| (1, format!("failed to serialize paths: {e}")))?
+    } else {
+        format!(
+            "data_dir:          {}\nstate_dir:         {}\nmetrics_log:       {}\nalarms_log:        {}\nrules_path:        {}\nyeet_script:       {}\ndeep_probe_script: {}",
+            report.data_dir,
+            report.state_dir,
+            report.metrics_log,
+            report.alarms_log,
+            report.rules_path,
+            report.yeet_script,
+            report.deep_probe_script
+        )
+    };
+    write_stdout_line(&out).map_err(|e| (1, e))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_disk(
+    mut roots: Vec<PathBuf>,
+    mut mounts: Vec<String>,
+    rules: Option<PathBuf>,
+    top: usize,
+    max_entries: u64,
+    max_depth: usize,
+    as_json: bool,
+) -> CmdResult {
+    if roots.is_empty() || mounts.is_empty() {
+        let rules_path = rules.unwrap_or_else(default_rules_path);
+        if let Ok(cfg) = load_rules(&rules_path) {
+            if roots.is_empty() {
+                roots = cfg
+                    .defaults
+                    .watch_dirs
+                    .iter()
+                    .map(|p| expand_tilde(p))
+                    .collect();
+            }
+            if mounts.is_empty() {
+                mounts = cfg.defaults.mountpoints;
+            }
+        }
+    }
+    let mut sampler = DiskSampler::new();
+    let mount_samples = sampler.sample_mountpoints(&mounts);
+    let scan = scan_watch_roots(&roots, top, max_entries, max_depth);
+    let report = DiskReport {
+        schema: SCHEMA_DISK.to_string(),
+        ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        mounts: mount_samples,
+        roots: scan.roots,
+        entries_scanned: scan.entries_scanned,
+        max_entries,
+        truncated: scan.truncated,
+    };
+    let out = if as_json {
+        serde_json::to_string(&report)
+            .map_err(|e| (1, format!("failed to serialize disk report: {e}")))?
+    } else {
+        format_disk_table(&report)
     };
     write_stdout_line(&out).map_err(|e| (1, e))?;
     Ok(())
@@ -917,6 +1049,29 @@ fn main() -> ExitCode {
             mode.into(),
             json || output == OutputFormat::Json,
         ),
+        Commands::Disk {
+            roots,
+            mounts,
+            rules,
+            top,
+            max_entries,
+            max_depth,
+            json,
+            output,
+        } => cmd_disk(
+            roots,
+            mounts,
+            rules,
+            top,
+            max_entries,
+            max_depth,
+            json || output == OutputFormat::Json,
+        ),
+        Commands::Paths {
+            rules,
+            json,
+            output,
+        } => cmd_paths(rules, json || output == OutputFormat::Json),
         Commands::Doctor {
             json,
             output,

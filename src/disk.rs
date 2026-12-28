@@ -1,9 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
+use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
+
 use crate::schema::DiskSample;
+
+pub const SCHEMA_DISK: &str = "hurld-disk/v1";
+pub const DEFAULT_DISK_TOP: usize = 20;
+pub const DEFAULT_DISK_MAX_ENTRIES: u64 = 200_000;
+pub const DEFAULT_DISK_MAX_DEPTH: usize = 64;
+const GIB: f64 = 1_073_741_824.0;
 
 pub const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -143,6 +154,459 @@ impl DiskSampler {
 
         samples
     }
+}
+
+/// Disk attribution report emitted by `hurld disk`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DiskReport {
+    pub schema: String,
+    pub ts: String,
+    pub mounts: Vec<DiskSample>,
+    pub roots: Vec<RootDiskUsage>,
+    pub entries_scanned: u64,
+    pub max_entries: u64,
+    pub truncated: bool,
+}
+
+/// Aggregated disk usage for a configured `watch_dirs` root.
+#[derive(Debug, Clone, Serialize)]
+pub struct RootDiskUsage {
+    pub root: String,
+    pub dev: u64,
+    pub total_bytes: u64,
+    pub children: Vec<DirUsage>,
+    pub nested_mounts: Vec<NestedMountUsage>,
+    pub skipped_aliases: u64,
+    pub errors: u64,
+}
+
+/// Size attribution for an immediate child entry under a `watch_dirs` root.
+#[derive(Debug, Clone, Serialize)]
+pub struct DirUsage {
+    pub path: String,
+    pub name: String,
+    pub dev: u64,
+    pub bytes: u64,
+    pub gib: f64,
+    pub files: u64,
+}
+
+/// Size attribution for a nested mountpoint (different `st_dev`) encountered while scanning a root.
+#[derive(Debug, Clone, Serialize)]
+pub struct NestedMountUsage {
+    pub path: String,
+    pub parent_child: String,
+    pub dev: u64,
+    pub bytes: u64,
+    pub gib: f64,
+    pub files: u64,
+}
+
+/// Filesystem metadata snapshot used by the injectable disk attribution walker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryMeta {
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+    pub is_dir: bool,
+    pub is_file: bool,
+}
+
+/// Result of scanning a list of `watch_dirs` roots.
+#[derive(Debug, Clone)]
+pub struct ScanResult {
+    pub roots: Vec<RootDiskUsage>,
+    pub entries_scanned: u64,
+    pub truncated: bool,
+}
+
+fn bytes_to_gib(bytes: u64) -> f64 {
+    ((bytes as f64 / GIB) * 1000.0).round() / 1000.0
+}
+
+fn real_meta(path: &Path) -> io::Result<EntryMeta> {
+    let m = fs::symlink_metadata(path)?;
+    let ft = m.file_type();
+    Ok(EntryMeta {
+        dev: m.dev(),
+        ino: m.ino(),
+        len: m.len(),
+        is_dir: ft.is_dir(),
+        is_file: ft.is_file(),
+    })
+}
+
+fn real_read_dir(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(path)? {
+        out.push(entry?.path());
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Scan immediate children of each `watch_dirs` root with global `(dev, ino)` deduplication,
+/// separate attribution for nested mount devices, and strict `max_entries` / `max_depth` bounds.
+pub fn scan_watch_roots(
+    roots: &[PathBuf],
+    top: usize,
+    max_entries: u64,
+    max_depth: usize,
+) -> ScanResult {
+    scan_watch_roots_with(roots, top, max_entries, max_depth, real_meta, real_read_dir)
+}
+
+/// Injectable variant of [`scan_watch_roots`] for deterministic unit testing.
+pub fn scan_watch_roots_with<M, R>(
+    roots: &[PathBuf],
+    top: usize,
+    max_entries: u64,
+    max_depth: usize,
+    mut meta_fn: M,
+    mut read_dir_fn: R,
+) -> ScanResult
+where
+    M: FnMut(&Path) -> io::Result<EntryMeta>,
+    R: FnMut(&Path) -> io::Result<Vec<PathBuf>>,
+{
+    let mut visited: HashSet<(u64, u64)> = HashSet::new();
+    let mut entries_scanned: u64 = 0;
+    let mut truncated = false;
+    let mut root_usages = Vec::new();
+
+    for root in roots {
+        if entries_scanned >= max_entries {
+            truncated = true;
+            break;
+        }
+        let root_meta = match meta_fn(root) {
+            Ok(m) => m,
+            Err(_) => {
+                root_usages.push(RootDiskUsage {
+                    root: root.display().to_string(),
+                    dev: 0,
+                    total_bytes: 0,
+                    children: Vec::new(),
+                    nested_mounts: Vec::new(),
+                    skipped_aliases: 0,
+                    errors: 1,
+                });
+                continue;
+            }
+        };
+
+        let mut root_usage = RootDiskUsage {
+            root: root.display().to_string(),
+            dev: root_meta.dev,
+            total_bytes: 0,
+            children: Vec::new(),
+            nested_mounts: Vec::new(),
+            skipped_aliases: 0,
+            errors: 0,
+        };
+
+        let children_paths = match read_dir_fn(root) {
+            Ok(list) => list,
+            Err(_) => {
+                root_usage.errors += 1;
+                root_usages.push(root_usage);
+                continue;
+            }
+        };
+
+        for child_path in children_paths {
+            if entries_scanned >= max_entries {
+                truncated = true;
+                break;
+            }
+            let child_meta = match meta_fn(&child_path) {
+                Ok(m) => m,
+                Err(_) => {
+                    root_usage.errors += 1;
+                    continue;
+                }
+            };
+            entries_scanned += 1;
+
+            let name = child_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| child_path.display().to_string());
+
+            if !visited.insert((child_meta.dev, child_meta.ino)) {
+                root_usage.skipped_aliases += 1;
+                continue;
+            }
+
+            let mut child_bytes = 0u64;
+            let mut child_files = 0u64;
+            let mut nested_map: HashMap<PathBuf, NestedMountUsage> = HashMap::new();
+
+            if child_meta.is_file {
+                child_bytes = child_bytes.saturating_add(child_meta.len);
+                child_files += 1;
+            } else if child_meta.is_dir && max_depth > 0 {
+                // If an immediate child itself lives on a different device, attribute it as nested.
+                if child_meta.dev != root_meta.dev {
+                    let mut n_bytes = 0u64;
+                    let mut n_files = 0u64;
+                    walk_dir_bucket(
+                        &child_path,
+                        child_meta.dev,
+                        &name,
+                        1,
+                        max_depth,
+                        max_entries,
+                        &mut entries_scanned,
+                        &mut truncated,
+                        &mut visited,
+                        &mut root_usage.skipped_aliases,
+                        &mut root_usage.errors,
+                        &mut n_bytes,
+                        &mut n_files,
+                        &mut nested_map,
+                        &mut meta_fn,
+                        &mut read_dir_fn,
+                    );
+                    root_usage.nested_mounts.push(NestedMountUsage {
+                        path: child_path.display().to_string(),
+                        parent_child: name.clone(),
+                        dev: child_meta.dev,
+                        bytes: n_bytes,
+                        gib: bytes_to_gib(n_bytes),
+                        files: n_files,
+                    });
+                } else {
+                    walk_dir_bucket(
+                        &child_path,
+                        child_meta.dev,
+                        &name,
+                        1,
+                        max_depth,
+                        max_entries,
+                        &mut entries_scanned,
+                        &mut truncated,
+                        &mut visited,
+                        &mut root_usage.skipped_aliases,
+                        &mut root_usage.errors,
+                        &mut child_bytes,
+                        &mut child_files,
+                        &mut nested_map,
+                        &mut meta_fn,
+                        &mut read_dir_fn,
+                    );
+                }
+            }
+
+            for (_, nm) in nested_map {
+                root_usage.nested_mounts.push(nm);
+            }
+
+            if child_meta.dev == root_meta.dev {
+                root_usage.total_bytes = root_usage.total_bytes.saturating_add(child_bytes);
+                root_usage.children.push(DirUsage {
+                    path: child_path.display().to_string(),
+                    name,
+                    dev: child_meta.dev,
+                    bytes: child_bytes,
+                    gib: bytes_to_gib(child_bytes),
+                    files: child_files,
+                });
+            }
+        }
+
+        root_usage
+            .children
+            .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+        root_usage.children.truncate(top);
+        root_usage
+            .nested_mounts
+            .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+        root_usages.push(root_usage);
+    }
+
+    ScanResult {
+        roots: root_usages,
+        entries_scanned,
+        truncated,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_dir_bucket<M, R>(
+    dir: &Path,
+    bucket_dev: u64,
+    parent_child: &str,
+    depth: usize,
+    max_depth: usize,
+    max_entries: u64,
+    entries_scanned: &mut u64,
+    truncated: &mut bool,
+    visited: &mut HashSet<(u64, u64)>,
+    skipped_aliases: &mut u64,
+    errors: &mut u64,
+    bucket_bytes: &mut u64,
+    bucket_files: &mut u64,
+    nested_map: &mut HashMap<PathBuf, NestedMountUsage>,
+    meta_fn: &mut M,
+    read_dir_fn: &mut R,
+) where
+    M: FnMut(&Path) -> io::Result<EntryMeta>,
+    R: FnMut(&Path) -> io::Result<Vec<PathBuf>>,
+{
+    if depth > max_depth || *entries_scanned >= max_entries {
+        if *entries_scanned >= max_entries {
+            *truncated = true;
+        }
+        return;
+    }
+
+    let entries = match read_dir_fn(dir) {
+        Ok(e) => e,
+        Err(_) => {
+            *errors += 1;
+            return;
+        }
+    };
+
+    for entry_path in entries {
+        if *entries_scanned >= max_entries {
+            *truncated = true;
+            return;
+        }
+        let meta = match meta_fn(&entry_path) {
+            Ok(m) => m,
+            Err(_) => {
+                *errors += 1;
+                continue;
+            }
+        };
+        *entries_scanned += 1;
+
+        if !visited.insert((meta.dev, meta.ino)) {
+            *skipped_aliases += 1;
+            continue;
+        }
+
+        if meta.dev != bucket_dev {
+            let mut n_bytes = 0u64;
+            let mut n_files = 0u64;
+            if meta.is_file {
+                n_bytes = meta.len;
+                n_files = 1;
+            } else if meta.is_dir {
+                walk_dir_bucket(
+                    &entry_path,
+                    meta.dev,
+                    parent_child,
+                    depth + 1,
+                    max_depth,
+                    max_entries,
+                    entries_scanned,
+                    truncated,
+                    visited,
+                    skipped_aliases,
+                    errors,
+                    &mut n_bytes,
+                    &mut n_files,
+                    nested_map,
+                    meta_fn,
+                    read_dir_fn,
+                );
+            }
+            let entry = nested_map
+                .entry(entry_path.clone())
+                .or_insert_with(|| NestedMountUsage {
+                    path: entry_path.display().to_string(),
+                    parent_child: parent_child.to_string(),
+                    dev: meta.dev,
+                    bytes: 0,
+                    gib: 0.0,
+                    files: 0,
+                });
+            entry.bytes = entry.bytes.saturating_add(n_bytes);
+            entry.gib = bytes_to_gib(entry.bytes);
+            entry.files += n_files;
+            continue;
+        }
+
+        if meta.is_file {
+            *bucket_bytes = bucket_bytes.saturating_add(meta.len);
+            *bucket_files += 1;
+        } else if meta.is_dir {
+            walk_dir_bucket(
+                &entry_path,
+                bucket_dev,
+                parent_child,
+                depth + 1,
+                max_depth,
+                max_entries,
+                entries_scanned,
+                truncated,
+                visited,
+                skipped_aliases,
+                errors,
+                bucket_bytes,
+                bucket_files,
+                nested_map,
+                meta_fn,
+                read_dir_fn,
+            );
+        }
+    }
+}
+
+/// Format a [`DiskReport`] as a concise human-readable table.
+pub fn format_disk_table(report: &DiskReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "hurld disk report ({}, scanned={}/{}{})",
+        report.ts,
+        report.entries_scanned,
+        report.max_entries,
+        if report.truncated { ", truncated" } else { "" }
+    ));
+
+    if !report.mounts.is_empty() {
+        lines.push("Mounts:".to_string());
+        for m in &report.mounts {
+            lines.push(format!(
+                "  {:<24} {:>6.2}% free  {:>8.2} GiB avail / {:>8.2} GiB total",
+                m.mount,
+                m.free_pct,
+                bytes_to_gib(m.avail_bytes),
+                bytes_to_gib(m.total_bytes),
+            ));
+        }
+    }
+
+    for r in &report.roots {
+        lines.push(format!(
+            "Root: {} (dev={}, total={:.3} GiB, skipped_aliases={}, errors={})",
+            r.root,
+            r.dev,
+            bytes_to_gib(r.total_bytes),
+            r.skipped_aliases,
+            r.errors
+        ));
+        for c in &r.children {
+            lines.push(format!(
+                "  {:<32} {:>9.3} GiB  {:>8} files",
+                c.name, c.gib, c.files
+            ));
+        }
+        if !r.nested_mounts.is_empty() {
+            lines.push("  Nested mounts (separate st_dev):".to_string());
+            for n in &r.nested_mounts {
+                lines.push(format!(
+                    "    {:<30} dev={}  {:>9.3} GiB  {:>8} files",
+                    n.path, n.dev, n.gib, n.files
+                ));
+            }
+        }
+    }
+
+    lines.join("\n")
 }
 
 #[cfg(test)]

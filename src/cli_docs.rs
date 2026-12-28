@@ -78,6 +78,14 @@ fn command_meta(name: &str) -> (&'static str, &'static [&'static str]) {
                 "hurld summary --window-min 10 --mode redacted-tillr --json",
             ],
         ),
+        "disk" => (
+            "Inspect",
+            &[
+                "hurld disk --root /home/user/code --top 10",
+                "hurld disk --rules rules.toml --json",
+            ],
+        ),
+        "paths" => ("Inspect", &["hurld paths", "hurld paths --json"]),
         "doctor" => (
             "Inspect",
             &[

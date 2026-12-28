@@ -116,10 +116,12 @@ pub fn evaluate_explain_with_env(
     let rest = &command[1..];
 
     match subcmd {
-        "summary" | "docs" | "doctor" | "explain" | "sink" | "__schema" => DecisionEnvelope::allow(
-            format!("subcommand '{subcmd}' has no external host prerequisites"),
-            format_next_cmd(command),
-        ),
+        "summary" | "disk" | "paths" | "docs" | "doctor" | "explain" | "sink" | "__schema" => {
+            DecisionEnvelope::allow(
+                format!("subcommand '{subcmd}' has no external host prerequisites"),
+                format_next_cmd(command),
+            )
+        }
         "watch" => {
             let rules_arg = match parse_flag_value(rest, "--rules") {
                 Ok(v) => v,
