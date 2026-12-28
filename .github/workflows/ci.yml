@@ -4,11 +4,29 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact commit SHA to verify for a release
+        required: false
+        type: string
+
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.sha != '' && format('CI-release-{0}', inputs.sha) || format('CI-{0}', github.ref) }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.sha != '') }}
+
+permissions:
+  contents: read
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
-      - run: just check-ci
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+
+      - uses: jdx/mise-action@v5
+
+      - name: Quality gate
+        run: just check-ci

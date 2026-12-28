@@ -1,0 +1,137 @@
+name: Release Request
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact 40-char commit SHA on origin/main to release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  eligibility:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: jdx/mise-action@v5
+
+      - name: Validate frozen SHA and CHANGELOG.md
+        id: meta
+        run: |
+          set -euo pipefail
+          sha="${{ inputs.sha }}"
+          if [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::sha must be a 40-char hex commit SHA, got '$sha'"
+            exit 2
+          fi
+          if ! git merge-base --is-ancestor "$sha" origin/main; then
+            echo "::error::commit $sha is not an ancestor of origin/main"
+            exit 1
+          fi
+          git checkout --detach "$sha"
+          version=$(sh scripts/release-version.sh)
+          sh scripts/changelog-section.sh "$version" >/dev/null
+          tag="v$version"
+          {
+            echo "sha=$sha"
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify exact-SHA CI proof
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node tools/release-gate/release-gate.mjs \
+            --repo "${{ github.repository }}" \
+            --sha "${{ steps.meta.outputs.sha }}" \
+            --workflow ci.yml \
+            --required-jobs check \
+            --check-tag "${{ steps.meta.outputs.tag }}" \
+            --dispatch-on-missing
+
+  prepare-target:
+    needs: eligibility
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.eligibility.outputs.sha }}
+          fetch-depth: 0
+
+      - uses: jdx/mise-action@v5
+
+      - name: Dry-run target build and release notes
+        run: |
+          cargo build --release --locked
+          base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${{ needs.eligibility.outputs.tag }}"
+          sh scripts/changelog-section.sh --link-base "$base" "${{ needs.eligibility.outputs.version }}" >/dev/null
+
+  tag-and-release:
+    needs: [eligibility, prepare-target]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Refuse workflow reruns
+        run: |
+          if [ "${GITHUB_RUN_ATTEMPT}" != "1" ]; then
+            echo "::error::refusing tag-and-release on rerun attempt ${GITHUB_RUN_ATTEMPT}; re-dispatch release-request.yml instead."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.eligibility.outputs.sha }}
+          fetch-depth: 0
+
+      - uses: jdx/mise-action@v5
+
+      - name: Re-verify exact-SHA CI proof
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node tools/release-gate/release-gate.mjs \
+            --repo "${{ github.repository }}" \
+            --sha "${{ needs.eligibility.outputs.sha }}" \
+            --workflow ci.yml \
+            --required-jobs check \
+            --check-tag "${{ needs.eligibility.outputs.tag }}"
+
+      - name: Create annotated tag and dispatch release.yml
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sha="${{ needs.eligibility.outputs.sha }}"
+          tag="${{ needs.eligibility.outputs.tag }}"
+          if git rev-parse "$tag" >/dev/null 2>&1; then
+            existing=$(git rev-parse "$tag^{commit}")
+            if [ "$existing" != "$sha" ]; then
+              echo "::error::tag $tag already exists at $existing (expected $sha)"
+              exit 1
+            fi
+            echo "Tag $tag already points to $sha."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" -m "Release $tag" "$sha"
+            git push origin "refs/tags/$tag"
+          fi
+          gh workflow run release.yml --ref "$tag" -f tag="$tag" -f sha="$sha"

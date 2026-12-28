@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (vX.Y.Z)
+        required: true
+        type: string
+      sha:
+        description: Expected commit SHA for the tag
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - uses: jdx/mise-action@v5
+
+      - name: Verify tag matches frozen SHA and extract release notes
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.tag }}"
+          expected_sha="${{ inputs.sha }}"
+          actual_sha=$(git rev-parse "$tag^{commit}")
+          if [ "$actual_sha" != "$expected_sha" ]; then
+            echo "::error::tag $tag resolves to $actual_sha, expected $expected_sha"
+            exit 1
+          fi
+          version="${tag#v}"
+          base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${tag}"
+          sh scripts/changelog-section.sh --link-base "$base" "$version" > "${RUNNER_TEMP}/notes.md"
+
+      - name: Build and package release binary
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.tag }}"
+          cargo build --release --locked
+          mkdir -p dist
+          tar -czf "dist/hurld-${tag}-x86_64-unknown-linux-gnu.tar.gz" \
+            -C target/release hurld \
+            -C "${GITHUB_WORKSPACE}" README.md LICENSE CHANGELOG.md rules.toml
+          (cd dist && sha256sum "hurld-${tag}-x86_64-unknown-linux-gnu.tar.gz" > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.tag }}"
+          gh release create "$tag" \
+            --title "$tag" \
+            --notes-file "${RUNNER_TEMP}/notes.md" \
+            dist/*
