@@ -66,9 +66,13 @@ function hotspotScore(r) {
   );
 }
 
+export const DEFAULT_MAX_ROWS = 16_384;
+
 export class PerfAggregator {
-  constructor() {
+  constructor({ maxRows = DEFAULT_MAX_ROWS } = {}) {
     this.rows = new Map();
+    this.maxRows = maxRows;
+    this.droppedRows = 0;
   }
 
   _getRow(cgroupId, comm) {
@@ -77,6 +81,10 @@ export class PerfAggregator {
     const key = `${cg}\0${c}`;
     let row = this.rows.get(key);
     if (!row) {
+      if (this.rows.size >= this.maxRows) {
+        this.droppedRows += 1;
+        return null;
+      }
       row = emptyRow(cg, c);
       this.rows.set(key, row);
     }
@@ -89,16 +97,22 @@ export class PerfAggregator {
     const n = Number(count);
     if (!Number.isFinite(n) || n <= 0) return;
     const row = this._getRow(cgroupId, comm);
-    row[field] += n;
+    if (row) row[field] += n;
   }
 
   addStall(cgroupId, comm, durationMs) {
     const ms = Number(durationMs);
     if (!Number.isFinite(ms) || ms <= 0) return;
     const row = this._getRow(cgroupId, comm);
+    if (!row) return;
     row.stalls_50ms += 1;
     row.stall_total_ms += ms;
     if (ms > row.max_stall_ms) row.max_stall_ms = ms;
+  }
+
+  reset() {
+    this.rows.clear();
+    this.droppedRows = 0;
   }
 
   flush(tsIso, intervalMs, topN = 25) {
@@ -133,7 +147,7 @@ export class PerfAggregator {
     }
 
     all.sort((a, b) => hotspotScore(b) - hotspotScore(a));
-    this.rows.clear();
+    this.reset();
 
     return {
       schema: "hurld/v1",

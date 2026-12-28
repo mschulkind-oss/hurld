@@ -62,6 +62,7 @@ export function parseDeepProbeArgs(args = {}) {
   let freq = 499;
   let top = 10;
   let redactCgroups = false;
+  let debugSyms = false;
 
   if (Array.isArray(args)) {
     for (let i = 0; i < args.length; i++) {
@@ -78,6 +79,8 @@ export function parseDeepProbeArgs(args = {}) {
         top = parsePositiveInt(args[++i], top, 1);
       } else if (a === "--redact-cgroups") {
         redactCgroups = true;
+      } else if (a === "--debug-syms") {
+        debugSyms = true;
       }
     }
   } else if (args && typeof args === "object") {
@@ -100,6 +103,10 @@ export function parseDeepProbeArgs(args = {}) {
     const rawRedact =
       args["redact-cgroups"] ?? args.redact_cgroups ?? args.redactCgroups;
     redactCgroups = Boolean(rawRedact);
+
+    const rawDebug =
+      args["debug-syms"] ?? args.debug_syms ?? args.debugSyms;
+    debugSyms = Boolean(rawDebug);
   }
 
   return {
@@ -109,6 +116,7 @@ export function parseDeepProbeArgs(args = {}) {
     freq,
     top,
     redactCgroups,
+    debugSyms,
   };
 }
 
@@ -177,11 +185,22 @@ function roundPct(count, total) {
   return Math.round((count * 10000) / total) / 100;
 }
 
+export const DEFAULT_MAX_LEAVES = 16_384;
+export const DEFAULT_MAX_STACKS = 16_384;
+export const DEFAULT_MAX_SYMBOLIZE_PIDS = 16;
+
 export class DeepProbeAggregator {
-  constructor() {
+  constructor({
+    maxLeaves = DEFAULT_MAX_LEAVES,
+    maxStacks = DEFAULT_MAX_STACKS,
+  } = {}) {
     this.totalSamples = 0;
     this.leafCounts = new Map();
     this.stackCounts = new Map();
+    this.maxLeaves = maxLeaves;
+    this.maxStacks = maxStacks;
+    this.droppedLeaves = 0;
+    this.droppedStacks = 0;
   }
 
   addSample(sample) {
@@ -211,17 +230,21 @@ export class DeepProbeAggregator {
     const leafKey = `${pid}\0${pc.toString(16)}`;
     let leaf = this.leafCounts.get(leafKey);
     if (!leaf) {
-      leaf = {
-        pc,
-        pid,
-        comm,
-        cgroup_id: cgroupId,
-        isKernel: kernel,
-        count: 0,
-      };
-      this.leafCounts.set(leafKey, leaf);
+      if (this.leafCounts.size < this.maxLeaves) {
+        leaf = {
+          pc,
+          pid,
+          comm,
+          cgroup_id: cgroupId,
+          isKernel: kernel,
+          count: 0,
+        };
+        this.leafCounts.set(leafKey, leaf);
+      } else {
+        this.droppedLeaves += 1;
+      }
     }
-    leaf.count += 1;
+    if (leaf) leaf.count += 1;
 
     const frames = [];
     if (kernel) {
@@ -239,16 +262,20 @@ export class DeepProbeAggregator {
     const stackKey = `${pid}\0${frames.map((f) => f.toString(16)).join(",")}`;
     let stack = this.stackCounts.get(stackKey);
     if (!stack) {
-      stack = {
-        frames,
-        pid,
-        comm,
-        cgroup_id: cgroupId,
-        count: 0,
-      };
-      this.stackCounts.set(stackKey, stack);
+      if (this.stackCounts.size < this.maxStacks) {
+        stack = {
+          frames,
+          pid,
+          comm,
+          cgroup_id: cgroupId,
+          count: 0,
+        };
+        this.stackCounts.set(stackKey, stack);
+      } else {
+        this.droppedStacks += 1;
+      }
     }
-    stack.count += 1;
+    if (stack) stack.count += 1;
   }
 
   getTopLeaves(topN = 10) {
@@ -271,7 +298,7 @@ export class DeepProbeAggregator {
     return all.slice(0, topN);
   }
 
-  collectIpsToSymbolize(topN = 10) {
+  collectIpsToSymbolize(topN = 10, maxPids = DEFAULT_MAX_SYMBOLIZE_PIDS) {
     const kernelSet = new Set();
     const userByPid = new Map();
 
@@ -281,6 +308,7 @@ export class DeepProbeAggregator {
       } else if (pid > 0) {
         let s = userByPid.get(pid);
         if (!s) {
+          if (userByPid.size >= maxPids) return;
           s = new Set();
           userByPid.set(pid, s);
         }

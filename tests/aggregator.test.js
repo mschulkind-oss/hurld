@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { PerfAggregator, decodeComm } from "../yeet/aggregator.js";
 
 test("decodeComm strips trailing NULs from strings and byte arrays", () => {
@@ -53,4 +54,33 @@ test("PerfAggregator decodes cpu_us and ctx_switch and weights them in hotspotSc
   assert.equal(rec.hotspots[0].cpu_us, 0);
   assert.equal(rec.hotspots[1].cpu_us, 20_000_000);
   assert.equal(rec.hotspots[1].ctx_switch, 0);
+});
+
+test("PerfAggregator caps tracked rows at maxRows and resets on flush", () => {
+  const agg = new PerfAggregator({ maxRows: 2 });
+  agg.addCounter(1n, 1, "a", 10);
+  agg.addCounter(2n, 1, "b", 20);
+  agg.addCounter(3n, 1, "c", 30);
+  // Existing row still updates even at cap.
+  agg.addCounter(1n, 1, "a", 5);
+  agg.addStall(4n, "d", 100);
+
+  assert.equal(agg.rows.size, 2);
+  assert.equal(agg.droppedRows, 2);
+
+  const rec = agg.flush("2026-12-10T04:22:00Z", 10000, 10);
+  assert.equal(rec.totals.unlink, 35);
+  assert.equal(rec.totals.stalls_50ms, 0);
+  assert.equal(agg.rows.size, 0);
+  assert.equal(agg.droppedRows, 0);
+});
+
+test("BPF sources avoid __builtin_memcpy and split optional btrfs kprobe", () => {
+  const hostBpf = readFileSync(new URL("../bpf/host_perf.bpf.c", import.meta.url), "utf8");
+  const btrfsBpf = readFileSync(new URL("../bpf/btrfs_perf.bpf.c", import.meta.url), "utf8");
+
+  assert.equal(hostBpf.includes("__builtin_memcpy"), false);
+  assert.equal(hostBpf.includes("btrfs_tree_lock_nested"), false);
+  assert.equal(btrfsBpf.includes("__builtin_memcpy"), false);
+  assert.equal(btrfsBpf.includes('SEC("kprobe/btrfs_tree_lock_nested")'), true);
 });

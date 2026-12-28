@@ -90,7 +90,7 @@ static __always_inline void bump_counter_comm(
 	struct perf_key key = {};
 	key.cgroup_id = cg_id;
 	key.op = op;
-	__builtin_memcpy(key.comm, comm, TASK_COMM_LEN);
+	bpf_probe_read_kernel(key.comm, TASK_COMM_LEN, comm);
 
 	u64 *val = bpf_map_lookup_elem(&perf_counts, &key);
 	if (val) {
@@ -139,13 +139,6 @@ SEC("kprobe/vfs_fsync_range")
 int kp_vfs_fsync_range(struct pt_regs *ctx)
 {
 	bump_counter(PERF_OP_FSYNC);
-	return 0;
-}
-
-SEC("kprobe/btrfs_tree_lock_nested")
-int kp_btrfs_tree_lock_nested(struct pt_regs *ctx)
-{
-	bump_counter(PERF_OP_BTRFS_WLOCK);
 	return 0;
 }
 
@@ -202,7 +195,7 @@ int tp_sched_switch(struct trace_event_raw_sched_switch *ctx)
 					ev->cgroup_id = cg_id;
 					ev->pid = next_pid;
 					ev->duration_ms = (u32)(delta_ns / 1000000ULL);
-					__builtin_memcpy(ev->comm, ctx->next_comm, TASK_COMM_LEN);
+					bpf_probe_read_kernel(ev->comm, TASK_COMM_LEN, ctx->next_comm);
 					bpf_ringbuf_submit(ev, 0);
 				}
 			}

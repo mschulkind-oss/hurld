@@ -16,7 +16,7 @@ import {
 const BSS_SECTION_NAME = "deep_pro.bss";
 const DEFAULT_CGROUP_ROOT = "/sys/fs/cgroup";
 
-async function symbolizeAll(kernelIps, userIpsByPid) {
+async function symbolizeAll(kernelIps, userIpsByPid, debugSyms = false) {
   const kernelSymbols = new Map();
   const userSymbols = new Map();
 
@@ -47,7 +47,7 @@ async function symbolizeAll(kernelIps, userIpsByPid) {
 
     let uInsp = null;
     try {
-      uInsp = await Inspector.process(pid, { debugSyms: true });
+      uInsp = await Inspector.process(pid, { debugSyms });
       const frames = await uInsp.symbolizeMany(ips);
       for (let i = 0; i < ips.length; i++) {
         pidMap.set(ips[i], normalizeSymbol(frames?.[i], ips[i]));
@@ -134,6 +134,7 @@ async function main() {
   const { kernelSymbols, userSymbols } = await symbolizeAll(
     kernelIps,
     userIpsByPid,
+    opts.debugSyms,
   );
 
   const report = agg.buildReport({

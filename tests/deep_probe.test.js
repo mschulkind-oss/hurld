@@ -19,6 +19,7 @@ test("parseDeepProbeArgs parses defaults, argv arrays, and minimist objects", ()
     freq: 499,
     top: 10,
     redactCgroups: false,
+    debugSyms: false,
   });
 
   const fromArr = parseDeepProbeArgs([
@@ -33,6 +34,7 @@ test("parseDeepProbeArgs parses defaults, argv arrays, and minimist objects", ()
     "--top",
     "5",
     "--redact-cgroups",
+    "--debug-syms",
   ]);
   assert.deepEqual(fromArr, {
     cgroupPath: "/sys/fs/cgroup/user.slice/jail-a.scope",
@@ -41,6 +43,7 @@ test("parseDeepProbeArgs parses defaults, argv arrays, and minimist objects", ()
     freq: 997,
     top: 5,
     redactCgroups: true,
+    debugSyms: true,
   });
 
   const fromObj = parseDeepProbeArgs({
@@ -50,6 +53,7 @@ test("parseDeepProbeArgs parses defaults, argv arrays, and minimist objects", ()
     freq: 250,
     top: 3,
     "redact-cgroups": true,
+    "debug-syms": true,
   });
   assert.deepEqual(fromObj, {
     cgroupPath: "/sys/fs/cgroup/system.slice",
@@ -58,6 +62,7 @@ test("parseDeepProbeArgs parses defaults, argv arrays, and minimist objects", ()
     freq: 250,
     top: 3,
     redactCgroups: true,
+    debugSyms: true,
   });
 
   // Invalid values fall back to defaults.
@@ -254,4 +259,23 @@ test("redactReport replaces cgroup paths and cgroup IDs with consistent opaque w
   assert.equal(serialized.includes("secret-project"), false);
   assert.equal(serialized.includes("7001"), false);
   assert.equal(serialized.includes("8002"), false);
+});
+
+test("DeepProbeAggregator bounds leaves, stacks, and symbolize PID count", () => {
+  const agg = new DeepProbeAggregator({ maxLeaves: 2, maxStacks: 2 });
+  agg.addSample({ pc: 0x401000n, pid: 10, cgroup_id: 1n, comm: "a", depth: 1, ips: [0x401000n] });
+  agg.addSample({ pc: 0x402000n, pid: 20, cgroup_id: 1n, comm: "b", depth: 1, ips: [0x402000n] });
+  agg.addSample({ pc: 0x403000n, pid: 30, cgroup_id: 1n, comm: "c", depth: 1, ips: [0x403000n] });
+  // Existing entries still increment.
+  agg.addSample({ pc: 0x401000n, pid: 10, cgroup_id: 1n, comm: "a", depth: 1, ips: [0x401000n] });
+
+  assert.equal(agg.leafCounts.size, 2);
+  assert.equal(agg.stackCounts.size, 2);
+  assert.equal(agg.droppedLeaves, 1);
+  assert.equal(agg.droppedStacks, 1);
+  assert.equal(agg.getTopLeaves(5)[0].count, 2);
+
+  const { userIpsByPid } = agg.collectIpsToSymbolize(5, 1);
+  assert.equal(userIpsByPid.size, 1);
+  assert.equal(userIpsByPid.has(10), true);
 });

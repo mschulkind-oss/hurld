@@ -60,6 +60,21 @@ async function main() {
   const control = await obj.start();
   const perfCounts = new HashMap(control, "perf_counts");
 
+  let btrfsCounts = null;
+  try {
+    const btrfsObj = new BpfObject({
+      exe: "../bin/btrfs_perf.bpf.o",
+      base: import.meta.dirname,
+    }).bind("perf_counts", { kind: "hash", btf_key: "perf_key" });
+    const btrfsControl = await btrfsObj.start();
+    btrfsCounts = new HashMap(btrfsControl, "perf_counts");
+    console.error("[hurld] attached optional btrfs_perf.bpf.o");
+  } catch (err) {
+    console.error(
+      `[hurld] optional btrfs_perf.bpf.o skipped: ${err?.message || err}`,
+    );
+  }
+
   await new RingBuf(control, "stall_rb").subscribe(
     (wrapper) => {
       try {
@@ -80,25 +95,34 @@ async function main() {
     `[hurld] attached host_perf.bpf.o (interval=${intervalMs}ms, top=${topN})`,
   );
 
+  async function drainIntoAgg(map) {
+    const drained = await map.drainBatch();
+    if (!Array.isArray(drained)) return;
+    for (const item of drained) {
+      const k = unwrapKey(Array.isArray(item) ? item[0] : item?.key);
+      const v = unwrapVal(Array.isArray(item) ? item[1] : item?.value);
+      if (k) {
+        agg.addCounter(k.cgroup_id, k.op, k.comm, v);
+      }
+    }
+  }
+
   let flushing = false;
   setInterval(async () => {
     if (flushing) return;
     flushing = true;
     try {
-      const drained = await perfCounts.drainBatch();
-      if (Array.isArray(drained)) {
-        for (const item of drained) {
-          const k = unwrapKey(Array.isArray(item) ? item[0] : item?.key);
-          const v = unwrapVal(Array.isArray(item) ? item[1] : item?.value);
-          if (k) {
-            agg.addCounter(k.cgroup_id, k.op, k.comm, v);
-          }
-        }
+      await drainIntoAgg(perfCounts);
+      if (btrfsCounts) {
+        await drainIntoAgg(btrfsCounts);
       }
       const record = agg.flush(new Date().toISOString(), intervalMs, topN);
       console.log(JSON.stringify(record));
     } catch (err) {
       console.error(`[hurld] flush error: ${err?.message || err}`);
+      if (agg.rows.size > 0) {
+        agg.reset();
+      }
     } finally {
       flushing = false;
     }

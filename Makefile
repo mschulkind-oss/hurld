@@ -11,7 +11,7 @@ SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user
 UNIT_NAME := hurld.service
 
 VMLINUX_H := bpf/vmlinux.h
-BPF_OBJS := bin/host_perf.bpf.o bin/deep_probe.bpf.o
+BPF_OBJS := bin/host_perf.bpf.o bin/btrfs_perf.bpf.o bin/deep_probe.bpf.o
 HURLD_BIN := target/release/hurld
 
 .PHONY: all bpf build test check-load install-user uninstall-user clean
