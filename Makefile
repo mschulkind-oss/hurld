@@ -12,7 +12,8 @@ UNIT_NAME := hurld.service
 
 VMLINUX_H := bpf/vmlinux.h
 BPF_OBJS := bin/host_perf.bpf.o bin/btrfs_perf.bpf.o bin/deep_probe.bpf.o
-HURLD_BIN := target/release/hurld
+TARGET_DIR ?= $(shell $(CARGO) metadata --no-deps --format-version 1 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+HURLD_BIN := $(if $(TARGET_DIR),$(TARGET_DIR),target)/release/hurld
 
 .PHONY: all bpf build test check-load install-user uninstall-user clean
 
@@ -67,4 +68,5 @@ uninstall-user:
 	rm -rf "$(INSTALL_DIR)"
 
 clean:
-	rm -rf bin $(VMLINUX_H) target
+	rm -rf bin $(VMLINUX_H)
+	"$(CARGO)" clean

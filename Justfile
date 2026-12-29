@@ -28,7 +28,8 @@ test:
 
 check-cli:
     cargo build
-    goldfish check ./target/debug/hurld --level 3 --probes goldfish.json --good-citizen
+    target_dir="$(cargo metadata --no-deps --format-version 1 | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"; \
+    goldfish check "${target_dir:-target}/debug/hurld" --level 3 --probes goldfish.json --good-citizen
 
 build:
     make bpf
