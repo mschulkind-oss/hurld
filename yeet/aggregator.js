@@ -67,6 +67,41 @@ function hotspotScore(r) {
 }
 
 export const DEFAULT_MAX_ROWS = 16_384;
+export const DEFAULT_MAX_DRAIN_BATCHES = 16;
+
+function unwrapBatchField(raw) {
+  if (raw && typeof raw === "object" && "value" in raw) {
+    return raw.value;
+  }
+  return raw;
+}
+
+/**
+ * Drain a yeet:bpf HashMap in a bounded loop until drainBatch() returns empty
+ * so partial batches never leave stale entries accumulating across ticks.
+ */
+export async function drainMapIntoAgg(
+  map,
+  agg,
+  { maxBatches = DEFAULT_MAX_DRAIN_BATCHES } = {},
+) {
+  let batches = 0;
+  let items = 0;
+  for (let i = 0; i < maxBatches; i++) {
+    const drained = await map.drainBatch();
+    if (!Array.isArray(drained) || drained.length === 0) break;
+    batches += 1;
+    items += drained.length;
+    for (const item of drained) {
+      const k = unwrapBatchField(Array.isArray(item) ? item[0] : item?.key);
+      const v = unwrapBatchField(Array.isArray(item) ? item[1] : item?.value);
+      if (k) {
+        agg.addCounter(k.cgroup_id, k.op, k.comm, v);
+      }
+    }
+  }
+  return { batches, items };
+}
 
 export class PerfAggregator {
   constructor({ maxRows = DEFAULT_MAX_ROWS } = {}) {

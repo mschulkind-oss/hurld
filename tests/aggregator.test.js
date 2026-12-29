@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { PerfAggregator, decodeComm } from "../yeet/aggregator.js";
+import { PerfAggregator, decodeComm, drainMapIntoAgg } from "../yeet/aggregator.js";
 
 test("decodeComm strips trailing NULs from strings and byte arrays", () => {
   assert.equal(decodeComm("git\0\0\0"), "git");
@@ -83,4 +83,29 @@ test("BPF sources avoid __builtin_memcpy and split optional btrfs kprobe", () =>
   assert.equal(hostBpf.includes("btrfs_tree_lock_nested"), false);
   assert.equal(btrfsBpf.includes("__builtin_memcpy"), false);
   assert.equal(btrfsBpf.includes('SEC("kprobe/btrfs_tree_lock_nested")'), true);
+});
+
+test("drainMapIntoAgg drains multiple batches until empty and respects maxBatches", async () => {
+  const batches = [
+    [[{ value: { cgroup_id: 1n, op: 7, comm: "restic" } }, { value: 500 }]],
+    [{ key: { cgroup_id: 1n, op: 8, comm: "restic" }, value: 42 }],
+    [],
+  ];
+  let idx = 0;
+  const map = { drainBatch: async () => batches[idx++] ?? [] };
+  const agg = new PerfAggregator();
+  const res = await drainMapIntoAgg(map, agg, { maxBatches: 5 });
+  assert.deepEqual(res, { batches: 2, items: 2 });
+  const rec = agg.flush("2026-12-29T20:12:25Z", 10000, 10);
+  assert.equal(rec.totals.cpu_us, 500);
+  assert.equal(rec.totals.ctx_switch, 42);
+
+  // Respects maxBatches even if the map keeps returning entries.
+  const infiniteMap = {
+    drainBatch: async () => [[{ cgroup_id: 2n, op: 1, comm: "busy" }, 1]],
+  };
+  const agg2 = new PerfAggregator();
+  const capped = await drainMapIntoAgg(infiniteMap, agg2, { maxBatches: 3 });
+  assert.deepEqual(capped, { batches: 3, items: 3 });
+  assert.equal(agg2.flush("2026-12-29T20:12:35Z", 10000, 10).totals.unlink, 3);
 });

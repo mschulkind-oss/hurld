@@ -2,7 +2,7 @@
 // Emits one content-free NDJSON record per interval to stdout.
 
 import { BpfObject, HashMap, RingBuf } from "yeet:bpf";
-import { PerfAggregator } from "./aggregator.js";
+import { PerfAggregator, drainMapIntoAgg } from "./aggregator.js";
 
 function parseArgs(args = {}) {
   let intervalMs = 10_000;
@@ -30,20 +30,6 @@ function parseArgs(args = {}) {
     }
   }
   return { intervalMs, topN };
-}
-
-function unwrapKey(rawKey) {
-  if (rawKey && typeof rawKey === "object" && "value" in rawKey) {
-    return rawKey.value;
-  }
-  return rawKey;
-}
-
-function unwrapVal(rawVal) {
-  if (rawVal && typeof rawVal === "object" && "value" in rawVal) {
-    return rawVal.value;
-  }
-  return rawVal;
 }
 
 async function main() {
@@ -95,26 +81,14 @@ async function main() {
     `[hurld] attached host_perf.bpf.o (interval=${intervalMs}ms, top=${topN})`,
   );
 
-  async function drainIntoAgg(map) {
-    const drained = await map.drainBatch();
-    if (!Array.isArray(drained)) return;
-    for (const item of drained) {
-      const k = unwrapKey(Array.isArray(item) ? item[0] : item?.key);
-      const v = unwrapVal(Array.isArray(item) ? item[1] : item?.value);
-      if (k) {
-        agg.addCounter(k.cgroup_id, k.op, k.comm, v);
-      }
-    }
-  }
-
   let flushing = false;
   setInterval(async () => {
     if (flushing) return;
     flushing = true;
     try {
-      await drainIntoAgg(perfCounts);
+      await drainMapIntoAgg(perfCounts, agg);
       if (btrfsCounts) {
-        await drainIntoAgg(btrfsCounts);
+        await drainMapIntoAgg(btrfsCounts, agg);
       }
       const record = agg.flush(new Date().toISOString(), intervalMs, topN);
       console.log(JSON.stringify(record));
