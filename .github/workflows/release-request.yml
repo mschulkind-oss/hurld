@@ -30,11 +30,13 @@ jobs:
 
       - name: Validate frozen SHA and CHANGELOG.md
         id: meta
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
-          sha="${{ inputs.sha }}"
-          if [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
-            echo "::error::sha must be a 40-char hex commit SHA, got '$sha'"
+          sha=$(printf '%s' "$INPUT_SHA" | tr '[:upper:]' '[:lower:]')
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sha must be a 40-char hex commit SHA, got '$INPUT_SHA'"
             exit 2
           fi
           if ! git merge-base --is-ancestor "$sha" origin/main; then
@@ -43,6 +45,19 @@ jobs:
           fi
           git checkout --detach "$sha"
           version=$(sh scripts/release-version.sh)
+          cargo_version=$(awk '
+            /^\[package\]/ { in_pkg=1; next }
+            /^\[/ { in_pkg=0 }
+            in_pkg && /^version[[:space:]]*=/ {
+              gsub(/^[^"]*"|".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          if [ "$cargo_version" != "$version" ]; then
+            echo "::error::Cargo.toml version ($cargo_version) does not match CHANGELOG.md version ($version)"
+            exit 1
+          fi
           sh scripts/changelog-section.sh "$version" >/dev/null
           tag="v$version"
           {
@@ -54,13 +69,15 @@ jobs:
       - name: Verify exact-SHA CI proof
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          META_SHA: ${{ steps.meta.outputs.sha }}
+          META_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           node tools/release-gate/release-gate.mjs \
             --repo "${{ github.repository }}" \
-            --sha "${{ steps.meta.outputs.sha }}" \
+            --sha "$META_SHA" \
             --workflow ci.yml \
             --required-jobs check \
-            --check-tag "${{ steps.meta.outputs.tag }}" \
+            --check-tag "$META_TAG" \
             --dispatch-on-missing
 
   prepare-target:
@@ -77,10 +94,13 @@ jobs:
       - uses: jdx/mise-action@v5
 
       - name: Dry-run target build and release notes
+        env:
+          META_TAG: ${{ needs.eligibility.outputs.tag }}
+          META_VERSION: ${{ needs.eligibility.outputs.version }}
         run: |
           cargo build --release --locked
-          base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${{ needs.eligibility.outputs.tag }}"
-          sh scripts/changelog-section.sh --link-base "$base" "${{ needs.eligibility.outputs.version }}" >/dev/null
+          base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${META_TAG}"
+          sh scripts/changelog-section.sh --link-base "$base" "$META_VERSION" >/dev/null
 
   tag-and-release:
     needs: [eligibility, prepare-target]
@@ -106,21 +126,25 @@ jobs:
       - name: Re-verify exact-SHA CI proof
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.eligibility.outputs.sha }}
+          TAG: ${{ needs.eligibility.outputs.tag }}
         run: |
           node tools/release-gate/release-gate.mjs \
             --repo "${{ github.repository }}" \
-            --sha "${{ needs.eligibility.outputs.sha }}" \
+            --sha "$SHA" \
             --workflow ci.yml \
             --required-jobs check \
-            --check-tag "${{ needs.eligibility.outputs.tag }}"
+            --check-tag "$TAG"
 
       - name: Create annotated tag and dispatch release.yml
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.eligibility.outputs.sha }}
+          TAG: ${{ needs.eligibility.outputs.tag }}
         run: |
           set -euo pipefail
-          sha="${{ needs.eligibility.outputs.sha }}"
-          tag="${{ needs.eligibility.outputs.tag }}"
+          sha="$SHA"
+          tag="$TAG"
           if git rev-parse "$tag" >/dev/null 2>&1; then
             existing=$(git rev-parse "$tag^{commit}")
             if [ "$existing" != "$sha" ]; then

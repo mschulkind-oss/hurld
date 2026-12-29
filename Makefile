@@ -18,7 +18,7 @@ HURLD_BIN := target/release/hurld
 
 all: bpf build
 
-$(VMLINUX_H):
+$(VMLINUX_H): /sys/kernel/btf/vmlinux
 	@set -eu; \
 	"$(BPFTOOL)" btf dump file /sys/kernel/btf/vmlinux format c > "$(VMLINUX_H).tmp" && \
 	mv "$(VMLINUX_H).tmp" "$(VMLINUX_H)"
@@ -47,7 +47,11 @@ install-user: bpf build
 	@mkdir -p "$(BIN_DIR)" "$(INSTALL_DIR)/yeet" "$(INSTALL_DIR)/bin" "$(STATE_DIR)" "$(SYSTEMD_USER_DIR)"
 	install -m 0755 "$(HURLD_BIN)" "$(BIN_DIR)/hurld"
 	cp -f yeet/*.js "$(INSTALL_DIR)/yeet/"
-	cp -f rules.toml "$(INSTALL_DIR)/rules.toml"
+	if [ ! -f "$(INSTALL_DIR)/rules.toml" ]; then \
+		cp rules.toml "$(INSTALL_DIR)/rules.toml"; \
+	else \
+		echo "Keeping existing $(INSTALL_DIR)/rules.toml (compare with rules.toml for new defaults)"; \
+	fi
 	cp -f $(BPF_OBJS) "$(INSTALL_DIR)/bin/"
 	sed -e 's|@BIN_DIR@|$(BIN_DIR)|g' \
 	    -e 's|@YEET_BIN@|$(YEET_BIN)|g' \

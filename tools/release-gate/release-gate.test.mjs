@@ -150,3 +150,99 @@ test("rejects when required job failed even if run succeeded", async () => {
     await srv.close();
   }
 });
+
+test("keeps polling when dispatched run has not materialized yet and matches requested/pending", async () => {
+  let calls = 0;
+  const srv = await startMock((req, url, res) => {
+    if (url.pathname.endsWith("/actions/workflows/ci.yml/dispatches") && req.method === "POST") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (url.pathname.endsWith("/actions/workflows/ci.yml/runs")) {
+      if (url.searchParams.get("event") === "workflow_dispatch") {
+        if (calls < 2) return sendJson(res, 200, { workflow_runs: [] });
+        if (calls === 2) {
+          return sendJson(res, 200, {
+            workflow_runs: [
+              { id: 404, event: "workflow_dispatch", status: "requested", name: `CI (sha=${SHA})`, head_sha: OTHER_SHA },
+            ],
+          });
+        }
+        return sendJson(res, 200, {
+          workflow_runs: [
+            { id: 404, event: "workflow_dispatch", status: "completed", conclusion: "success", name: `CI (sha=${SHA})`, head_sha: OTHER_SHA },
+          ],
+        });
+      }
+      calls += 1;
+      return sendJson(res, 200, { workflow_runs: [] });
+    }
+    if (url.pathname.endsWith("/actions/runs/404/jobs")) {
+      return sendJson(res, 200, {
+        jobs: [{ name: "check", status: "completed", conclusion: "success" }],
+      });
+    }
+    sendJson(res, 404, {});
+  });
+  try {
+    const cfg = parseArgs([
+      "--repo", "mschulkind-oss/hurld",
+      "--sha", SHA.toUpperCase(),
+      "--required-jobs", "check",
+      "--dispatch-on-missing",
+      "--api-base", srv.base,
+      "--poll-interval-ms", "5",
+      "--timeout-ms", "1000",
+    ]);
+    assert.equal(cfg.sha, SHA);
+    const out = await runGate(cfg, { log: () => {} });
+    assert.equal(out.ok, true);
+    assert.equal(out.dispatched, true);
+    assert.equal(out.runId, 404);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("ignores pull_request runs when verifying exact SHA", async () => {
+  const srv = await startMock((req, url, res) => {
+    if (url.pathname.endsWith("/actions/workflows/ci.yml/runs")) {
+      if (url.searchParams.get("event") === "workflow_dispatch") {
+        return sendJson(res, 200, { workflow_runs: [] });
+      }
+      return sendJson(res, 200, {
+        workflow_runs: [
+          { id: 505, event: "pull_request", status: "completed", conclusion: "success" },
+        ],
+      });
+    }
+    sendJson(res, 404, {});
+  });
+  try {
+    const cfg = parseArgs([
+      "--repo", "mschulkind-oss/hurld",
+      "--sha", SHA,
+      "--required-jobs", "check",
+      "--api-base", srv.base,
+    ]);
+    await assert.rejects(() => runGate(cfg, { log: () => {} }), /no passing ci.yml run/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("rejects invalid timeout-ms and poll-interval-ms", () => {
+  assert.throws(
+    () => parseArgs(["--repo", "o/r", "--sha", SHA, "--timeout-ms", "0"]),
+    /--timeout-ms/,
+  );
+  assert.throws(
+    () => parseArgs(["--repo", "o/r", "--sha", SHA, "--timeout-ms", "abc"]),
+    /--timeout-ms/,
+  );
+  assert.throws(
+    () => parseArgs(["--repo", "o/r", "--sha", SHA, "--poll-interval-ms", "-5"]),
+    /--poll-interval-ms/,
+  );
+});

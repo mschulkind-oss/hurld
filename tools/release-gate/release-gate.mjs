@@ -46,6 +46,15 @@ export function parseArgs(argv) {
   if (!/^[0-9a-fA-F]{40}$/.test(cfg.sha)) {
     throw new Error(`--sha must be a 40-char hex commit SHA, got '${cfg.sha}'`);
   }
+  cfg.sha = cfg.sha.toLowerCase();
+  if (!Number.isFinite(cfg.timeoutMs) || cfg.timeoutMs <= 0) {
+    throw new Error(`--timeout-ms must be a finite positive number, got '${cfg.timeoutMs}'`);
+  }
+  if (!Number.isFinite(cfg.pollIntervalMs) || cfg.pollIntervalMs <= 0) {
+    throw new Error(
+      `--poll-interval-ms must be a finite positive number, got '${cfg.pollIntervalMs}'`,
+    );
+  }
   return cfg;
 }
 
@@ -99,7 +108,40 @@ async function listRuns(cfg) {
     throw new Error(`failed to list workflow runs: HTTP ${res.status}`);
   }
   const data = await res.json();
-  return Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+  const bySha = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+  return bySha.filter((r) => r.event !== "pull_request");
+}
+
+async function listDispatchedRuns(cfg) {
+  const q = new URLSearchParams({ event: "workflow_dispatch", per_page: "20" });
+  const res = await ghFetch(
+    cfg,
+    `/repos/${cfg.repo}/actions/workflows/${encodeURIComponent(cfg.workflow)}/runs?${q}`,
+  );
+  if (!res.ok) {
+    throw new Error(`failed to list dispatched workflow runs: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+  const needle = `sha=${cfg.sha}`.toLowerCase();
+  return runs.filter((r) => {
+    const head = (r.head_sha || "").toLowerCase();
+    const name = (r.name || "").toLowerCase();
+    const title = (r.display_title || "").toLowerCase();
+    return head === cfg.sha || name.includes(needle) || title.includes(needle);
+  });
+}
+
+function mergeRuns(a, b) {
+  const seen = new Set();
+  const out = [];
+  for (const r of [...a, ...b]) {
+    if (!seen.has(r.id)) {
+      seen.add(r.id);
+      out.push(r);
+    }
+  }
+  return out;
 }
 
 async function listJobs(cfg, runId) {
@@ -140,6 +182,14 @@ function requiredJobsGreen(jobs, requiredJobs) {
   return true;
 }
 
+const IN_FLIGHT_STATUSES = new Set([
+  "queued",
+  "in_progress",
+  "waiting",
+  "requested",
+  "pending",
+]);
+
 export async function runGate(cfg, { log = console.log } = {}) {
   await checkTagState(cfg);
 
@@ -147,7 +197,9 @@ export async function runGate(cfg, { log = console.log } = {}) {
   let dispatched = false;
 
   while (true) {
-    const runs = await listRuns(cfg);
+    const headRuns = await listRuns(cfg);
+    const dispatchRuns = await listDispatchedRuns(cfg).catch(() => []);
+    const runs = mergeRuns(headRuns, dispatchRuns);
     const completedSuccess = runs.filter(
       (r) => r.status === "completed" && r.conclusion === "success",
     );
@@ -161,14 +213,14 @@ export async function runGate(cfg, { log = console.log } = {}) {
       }
     }
 
-    const inFlight = runs.some(
-      (r) => r.status === "queued" || r.status === "in_progress" || r.status === "waiting",
-    );
+    const inFlight = runs.some((r) => IN_FLIGHT_STATUSES.has(r.status));
     if (!inFlight) {
       if (cfg.dispatchOnMissing && !dispatched) {
         log(`release-gate: dispatching ${cfg.workflow} for ${cfg.sha}...`);
         await dispatchWorkflow(cfg);
         dispatched = true;
+      } else if (dispatched && runs.length === 0) {
+        // Dispatched run has not materialized in the API yet; keep polling until deadline.
       } else {
         throw new Error(
           `no passing ${cfg.workflow} run for ${cfg.sha} (required jobs: [${cfg.requiredJobs.join(", ")}])`,

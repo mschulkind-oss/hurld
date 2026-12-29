@@ -27,11 +27,22 @@ jobs:
       - uses: jdx/mise-action@v5
 
       - name: Verify tag matches frozen SHA and extract release notes
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
-          tag="${{ inputs.tag }}"
-          expected_sha="${{ inputs.sha }}"
-          actual_sha=$(git rev-parse "$tag^{commit}")
+          tag="$INPUT_TAG"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must match vX.Y.Z, got '$tag'"
+            exit 2
+          fi
+          if [[ ! "$INPUT_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::sha must be a 40-char hex commit SHA, got '$INPUT_SHA'"
+            exit 2
+          fi
+          expected_sha=$(printf '%s' "$INPUT_SHA" | tr '[:upper:]' '[:lower:]')
+          actual_sha=$(git rev-parse "$tag^{commit}" | tr '[:upper:]' '[:lower:]')
           if [ "$actual_sha" != "$expected_sha" ]; then
             echo "::error::tag $tag resolves to $actual_sha, expected $expected_sha"
             exit 1
@@ -41,23 +52,34 @@ jobs:
           sh scripts/changelog-section.sh --link-base "$base" "$version" > "${RUNNER_TEMP}/notes.md"
 
       - name: Build and package release binary
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          tag="${{ inputs.tag }}"
+          tag="$INPUT_TAG"
+          pkg_name="hurld-${tag}-x86_64-unknown-linux-gnu"
           cargo build --release --locked
-          mkdir -p dist
-          tar -czf "dist/hurld-${tag}-x86_64-unknown-linux-gnu.tar.gz" \
-            -C target/release hurld \
-            -C "${GITHUB_WORKSPACE}" README.md LICENSE CHANGELOG.md rules.toml
-          (cd dist && sha256sum "hurld-${tag}-x86_64-unknown-linux-gnu.tar.gz" > SHA256SUMS)
+          mkdir -p "dist/${pkg_name}"
+          cp target/release/hurld "dist/${pkg_name}/"
+          cp README.md LICENSE CHANGELOG.md rules.toml Makefile hurld.service.in "dist/${pkg_name}/"
+          cp -r yeet bpf "dist/${pkg_name}/"
+          tar -czf "dist/${pkg_name}.tar.gz" -C dist "${pkg_name}"
+          rm -rf "dist/${pkg_name}"
+          (cd dist && sha256sum "${pkg_name}.tar.gz" > SHA256SUMS)
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          tag="${{ inputs.tag }}"
-          gh release create "$tag" \
-            --title "$tag" \
-            --notes-file "${RUNNER_TEMP}/notes.md" \
-            dist/*
+          tag="$INPUT_TAG"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+            gh release edit "$tag" --title "$tag" --notes-file "${RUNNER_TEMP}/notes.md"
+          else
+            gh release create "$tag" \
+              --title "$tag" \
+              --notes-file "${RUNNER_TEMP}/notes.md" \
+              dist/*
+          fi

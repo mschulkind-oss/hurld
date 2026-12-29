@@ -52,6 +52,7 @@ done: check-ci
 last-release:
     @git tag --list 'v[0-9]*' --sort=-v:refname | head -1
 
+[positional-arguments]
 release *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -69,6 +70,19 @@ release *args:
         exit 1
     fi
     version=$(sh scripts/release-version.sh)
+    cargo_version=$(awk '
+        /^\[package\]/ { in_pkg=1; next }
+        /^\[/ { in_pkg=0 }
+        in_pkg && /^version[[:space:]]*=/ {
+            gsub(/^[^"]*"|".*$/, "")
+            print
+            exit
+        }
+    ' Cargo.toml)
+    if [ "$cargo_version" != "$version" ]; then
+        echo "error: Cargo.toml version ($cargo_version) does not match CHANGELOG.md version ($version)" >&2
+        exit 1
+    fi
     sh scripts/changelog-section.sh "$version" >/dev/null
     tag="v$version"
     git fetch origin main --tags
