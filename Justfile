@@ -35,10 +35,37 @@ build:
     make bpf
     cargo build --release
 
-alias deploy := install
-
 install:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -n "${YOLO_VERSION:-}" ]; then
+        echo "✗ 'just install' is host-only — refusing inside a jail (YOLO_VERSION set)." >&2
+        exit 1
+    fi
     make install-user
+
+deploy: install
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -n "${YOLO_VERSION:-}" ]; then
+        echo "✗ 'just deploy' is host-only — refusing inside a jail (YOLO_VERSION set)." >&2
+        exit 1
+    fi
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+        systemctl --user daemon-reload
+        if systemctl --user is-active --quiet hurld.service; then
+            systemctl --user restart hurld.service
+            echo "Restarted user service hurld.service"
+        elif systemctl --user is-enabled --quiet hurld.service; then
+            systemctl --user start hurld.service
+            echo "Started enabled user service hurld.service"
+        else
+            echo "hurld.service installed (not enabled); run: systemctl --user enable --now hurld.service"
+        fi
+    else
+        echo "systemctl --user unavailable; skipping hurld.service restart"
+    fi
+    "${HOME}/.local/bin/hurld" doctor || true
 
 uninstall:
     make uninstall-user
