@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +23,28 @@ const MIN_GROWTH_DT_SEC: f64 = 5.0;
 const MAX_DISK_GAP_SEC: f64 = 600.0;
 const DEFAULT_GROWTH_WINDOW_SEC: f64 = 60.0;
 const MIN_GROWTH_WINDOW_SEC: f64 = 10.0;
+const MAX_PROBE_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+const DISPATCH_CHILD_TIMEOUT: Duration = Duration::from_secs(10);
+
+const PERF_METRICS: &[&str] = &[
+    "btrfs_wlock_per_s",
+    "unlink_per_s",
+    "rename_per_s",
+    "create_per_s",
+    "exec_per_s",
+    "fsync_per_s",
+    "cpu_pct",
+    "ctx_switch_per_s",
+    "stalls_50ms",
+    "max_stall_ms",
+    "stall_total_ms",
+];
+
+const MOUNT_METRICS: &[&str] = &["disk_free_pct", "disk_growth_gib_per_min"];
+
+fn comm_matches_pattern(comm: &str, pattern: &str) -> bool {
+    comm == pattern || comm.starts_with(pattern)
+}
 
 fn round2(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
@@ -31,6 +54,15 @@ pub fn load_rules(path: &Path) -> io::Result<RulesConfig> {
     let raw = fs::read_to_string(path)?;
     let cfg: RulesConfig =
         toml::from_str(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if !cfg.defaults.cooldown_sec.is_finite() || cfg.defaults.cooldown_sec < 0.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "defaults.cooldown_sec must be finite and >= 0, got {}",
+                cfg.defaults.cooldown_sec
+            ),
+        ));
+    }
     for rule in &cfg.rules {
         if let Some(cmp) = rule.comparator.as_deref()
             && cmp != "gte"
@@ -41,6 +73,57 @@ pub fn load_rules(path: &Path) -> io::Result<RulesConfig> {
                 format!(
                     "rule '{}' has invalid comparator '{}'; expected 'gte' or 'lte'",
                     rule.id, cmp
+                ),
+            ));
+        }
+        if !matches!(rule.scope.as_str(), "per_comm" | "comm_group" | "per_mount") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "rule '{}' has invalid scope '{}'; expected 'per_comm', 'comm_group', or 'per_mount'",
+                    rule.id, rule.scope
+                ),
+            ));
+        }
+        if !rule.threshold.is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "rule '{}' has non-finite threshold {}",
+                    rule.id, rule.threshold
+                ),
+            ));
+        }
+        if rule.consecutive < 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "rule '{}' must have consecutive >= 1, got {}",
+                    rule.id, rule.consecutive
+                ),
+            ));
+        }
+        if let Some(cd) = rule.cooldown_sec
+            && (!cd.is_finite() || cd < 0.0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "rule '{}' cooldown_sec must be finite and >= 0, got {}",
+                    rule.id, cd
+                ),
+            ));
+        }
+        let valid_metric = match rule.scope.as_str() {
+            "per_mount" => MOUNT_METRICS.contains(&rule.metric.as_str()),
+            _ => PERF_METRICS.contains(&rule.metric.as_str()),
+        };
+        if !valid_metric {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "rule '{}' has unknown metric '{}' for scope '{}'",
+                    rule.id, rule.metric, rule.scope
                 ),
             ));
         }
@@ -174,6 +257,11 @@ impl WatchdogEngine {
         self.cg_map = cg_map;
     }
 
+    /// Number of retained disk history samples for `mount` (bounded at 60).
+    pub fn disk_history_len(&self, mount: &str) -> usize {
+        self.disk_history.get(mount).map_or(0, VecDeque::len)
+    }
+
     /// Atomically replace rules, routes, and default cooldown while preserving
     /// surviving rule streaks/cooldowns and all redacted workspace buckets.
     pub fn reload_config(&mut self, cfg: RulesConfig) -> ReloadSummary {
@@ -252,10 +340,12 @@ impl WatchdogEngine {
         let window = growth_window_sec
             .unwrap_or(DEFAULT_GROWTH_WINDOW_SEC)
             .max(MIN_GROWTH_WINDOW_SEC);
+        // Find the oldest sample strictly earlier than ts_epoch within `window`.
+        // If all prior samples are older than `window`, fall back to the most recent prior sample.
         let baseline = queue
             .iter()
-            .find(|&&(t, _)| ts_epoch - t <= window)
-            .or_else(|| queue.front());
+            .find(|&&(t, _)| t < ts_epoch && ts_epoch - t <= window)
+            .or_else(|| queue.iter().rev().find(|&&(t, _)| t < ts_epoch));
         let Some(&(t0, u0)) = baseline else {
             return 0.0;
         };
@@ -300,56 +390,86 @@ impl WatchdogEngine {
             let mut candidates: Vec<(String, String, f64, AlarmDetails, Option<String>)> =
                 Vec::new();
             if rule.scope == "per_comm" {
+                let mut dedup: HashMap<(String, String), (f64, AlarmDetails, Option<String>)> =
+                    HashMap::new();
                 for h in &rec.hotspots {
+                    if !rule.comms.is_empty()
+                        && !rule.comms.iter().any(|w| comm_matches_pattern(&h.comm, w))
+                    {
+                        continue;
+                    }
+                    if rule
+                        .exclude_comms
+                        .iter()
+                        .any(|ex| comm_matches_pattern(&h.comm, ex))
+                    {
+                        continue;
+                    }
                     let raw_scope = self.scope_label(&h.cgroup_id);
                     let val = metric_value(h, &rule.metric, interval_sec);
                     if matches_threshold(val, rule) {
                         let target_cg =
                             is_positive_cgroup_id(&h.cgroup_id).then(|| h.cgroup_id.clone());
-                        candidates.push((
-                            raw_scope,
-                            h.comm.clone(),
-                            val,
-                            AlarmDetails {
-                                unlink: Some(h.unlink),
-                                rename: Some(h.rename),
-                                exec: Some(h.exec),
-                                btrfs_wlock: Some(h.btrfs_wlock),
-                                stalls_50ms: Some(h.stalls_50ms),
-                                max_stall_ms: Some(h.max_stall_ms),
-                                cpu_pct: Some(
-                                    ((h.cpu_us as f64 / 10_000.0 / interval_sec) * 100.0).round()
-                                        / 100.0,
-                                ),
-                                ctx_switch: Some(h.ctx_switch),
-                                workspaces: None,
-                                ..Default::default()
-                            },
-                            target_cg,
-                        ));
+                        let details = AlarmDetails {
+                            unlink: Some(h.unlink),
+                            rename: Some(h.rename),
+                            exec: Some(h.exec),
+                            btrfs_wlock: Some(h.btrfs_wlock),
+                            stalls_50ms: Some(h.stalls_50ms),
+                            max_stall_ms: Some(h.max_stall_ms),
+                            cpu_pct: Some(
+                                ((h.cpu_us as f64 / 10_000.0 / interval_sec) * 100.0).round()
+                                    / 100.0,
+                            ),
+                            ctx_switch: Some(h.ctx_switch),
+                            workspaces: None,
+                            ..Default::default()
+                        };
+                        let key = (raw_scope, h.comm.clone());
+                        match dedup.get_mut(&key) {
+                            Some((best_val, best_details, best_cg)) => {
+                                let better = match effective_comparator(rule) {
+                                    "lte" => val < *best_val,
+                                    _ => val > *best_val,
+                                };
+                                if better {
+                                    *best_val = val;
+                                    *best_details = details;
+                                    *best_cg = target_cg;
+                                }
+                            }
+                            None => {
+                                dedup.insert(key, (val, details, target_cg));
+                            }
+                        }
                     }
+                }
+                for ((raw_scope, comm), (val, details, target_cg)) in dedup {
+                    candidates.push((raw_scope, comm, val, details, target_cg));
                 }
             } else if rule.scope == "comm_group" {
                 let mut agg = Hotspot::default();
                 let mut matched_scopes: HashSet<String> = HashSet::new();
                 let mut matched_cgroup_ids: HashSet<String> = HashSet::new();
                 for h in &rec.hotspots {
-                    if rule
-                        .comms
-                        .iter()
-                        .any(|w| h.comm == *w || h.comm.starts_with(w.as_str()))
+                    if rule.comms.iter().any(|w| comm_matches_pattern(&h.comm, w))
+                        && !rule
+                            .exclude_comms
+                            .iter()
+                            .any(|ex| comm_matches_pattern(&h.comm, ex))
                     {
                         matched_scopes.insert(self.scope_label(&h.cgroup_id));
                         matched_cgroup_ids.insert(h.cgroup_id.clone());
-                        agg.unlink += h.unlink;
-                        agg.rename += h.rename;
-                        agg.create += h.create;
-                        agg.exec += h.exec;
-                        agg.fsync += h.fsync;
-                        agg.btrfs_wlock += h.btrfs_wlock;
-                        agg.cpu_us += h.cpu_us;
-                        agg.ctx_switch += h.ctx_switch;
-                        agg.stalls_50ms += h.stalls_50ms;
+                        agg.unlink = agg.unlink.saturating_add(h.unlink);
+                        agg.rename = agg.rename.saturating_add(h.rename);
+                        agg.create = agg.create.saturating_add(h.create);
+                        agg.exec = agg.exec.saturating_add(h.exec);
+                        agg.fsync = agg.fsync.saturating_add(h.fsync);
+                        agg.btrfs_wlock = agg.btrfs_wlock.saturating_add(h.btrfs_wlock);
+                        agg.cpu_us = agg.cpu_us.saturating_add(h.cpu_us);
+                        agg.ctx_switch = agg.ctx_switch.saturating_add(h.ctx_switch);
+                        agg.stalls_50ms = agg.stalls_50ms.saturating_add(h.stalls_50ms);
+                        agg.stall_total_ms = agg.stall_total_ms.saturating_add(h.stall_total_ms);
                         if h.max_stall_ms > agg.max_stall_ms {
                             agg.max_stall_ms = h.max_stall_ms;
                         }
@@ -429,6 +549,7 @@ impl WatchdogEngine {
                     continue;
                 }
                 if let Some(&last) = self.last_fired.get(&key)
+                    && ts_epoch >= last
                     && (ts_epoch - last) < cooldown
                 {
                     continue;
@@ -476,50 +597,93 @@ impl WatchdogEngine {
     }
 }
 
-pub fn dispatch_alarm(alarm: &AlarmEvent, alarms_log: &Path) -> Vec<String> {
-    dispatch_alarm_with(alarm, alarms_log, |cmd, stdin_json| {
-        let Some((prog, args)) = cmd.split_first() else {
-            return;
-        };
-        let mut child = Command::new(prog);
-        child.args(args);
-        if stdin_json.is_some() {
-            child.stdin(Stdio::piped());
-        }
-        if let Ok(mut spawned) = child.spawn() {
-            if let Some(payload) = stdin_json
-                && let Some(mut stdin) = spawned.stdin.take()
-            {
-                let _ = stdin.write_all(payload.as_bytes());
+fn run_dispatch_command(cmd: &[String], stdin_json: Option<&str>) {
+    let Some((prog, args)) = cmd.split_first() else {
+        return;
+    };
+    let mut child = Command::new(prog);
+    child
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    if stdin_json.is_some() {
+        child.stdin(Stdio::piped());
+    }
+    let Ok(mut spawned) = child.spawn() else {
+        return;
+    };
+    let pgid = spawned.id() as i32;
+    if let Some(payload) = stdin_json
+        && let Some(mut stdin) = spawned.stdin.take()
+    {
+        let _ = stdin.write_all(payload.as_bytes());
+        let _ = stdin.write_all(b"\n");
+    }
+    let deadline = Instant::now() + DISPATCH_CHILD_TIMEOUT;
+    loop {
+        match spawned.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    crate::signal::send_pgid_signal(pgid, libc::SIGKILL);
+                    let _ = spawned.kill();
+                    let _ = spawned.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
             }
-            let _ = spawned.wait();
+            Err(_) => {
+                crate::signal::send_pgid_signal(pgid, libc::SIGKILL);
+                let _ = spawned.kill();
+                let _ = spawned.wait();
+                break;
+            }
         }
-    })
+    }
+}
+
+pub fn dispatch_alarm(alarm: &AlarmEvent, alarms_log: &Path) -> Vec<String> {
+    dispatch_alarm_with(alarm, alarms_log, run_dispatch_command)
 }
 
 pub fn dispatch_alarm_with<F>(alarm: &AlarmEvent, alarms_log: &Path, mut runner: F) -> Vec<String>
 where
     F: FnMut(&[String], Option<&str>),
 {
+    let mut taken = dispatch_alarm_log(alarm, alarms_log);
+    taken.extend(dispatch_alarm_external(alarm, &mut runner));
+    taken
+}
+
+fn dispatch_alarm_log(alarm: &AlarmEvent, alarms_log: &Path) -> Vec<String> {
+    let mut taken = Vec::new();
+    if alarm.actions.iter().any(|a| a == "log") {
+        if let Some(parent) = alarms_log.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut fh) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(alarms_log)
+            && let Ok(line) = serde_json::to_string(alarm)
+        {
+            let _ = writeln!(fh, "{line}");
+            taken.push("log".to_string());
+        }
+    }
+    taken
+}
+
+fn dispatch_alarm_external<F>(alarm: &AlarmEvent, runner: &mut F) -> Vec<String>
+where
+    F: FnMut(&[String], Option<&str>),
+{
     let mut taken = Vec::new();
     for action in &alarm.actions {
         match action.as_str() {
-            "log" => {
-                if let Some(parent) = alarms_log.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if let Ok(mut fh) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(alarms_log)
-                    && let Ok(line) = serde_json::to_string(alarm)
-                {
-                    let _ = writeln!(fh, "{line}");
-                    taken.push("log".to_string());
-                }
-            }
             "notify" => {
                 let title = format!("hurld [{}]: {}", alarm.severity, alarm.rule_id);
                 let body = format!(
@@ -546,7 +710,13 @@ where
 }
 
 fn is_allowed_redacted_cgroup(s: &str) -> bool {
-    s == "host" || s == "all-jails" || s.starts_with("ws-")
+    if s == "host" || s == "all-jails" {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix("ws-") {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    false
 }
 
 fn scrub_cgroup_field(val: &mut serde_json::Value) {
@@ -657,15 +827,36 @@ impl DeepProbeRunner {
         if redact {
             cmd.arg("--redact-cgroups");
         }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
 
         let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        let pgid = child.id() as i32;
+
+        // Drain stdout and stderr concurrently in bounded reader threads to prevent pipe deadlocks.
+        let stdout_handle = child.stdout.take().map(|out| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = out.take(MAX_PROBE_OUTPUT_BYTES).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|err| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = err.take(MAX_PROBE_OUTPUT_BYTES).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        });
+
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
                 Ok(None) => {
                     if Instant::now() >= deadline {
+                        crate::signal::send_pgid_signal(pgid, libc::SIGKILL);
                         let _ = child.kill();
                         let _ = child.wait();
                         return Err(format!("timeout after {timeout_ms}ms"));
@@ -673,6 +864,7 @@ impl DeepProbeRunner {
                     thread::sleep(Duration::from_millis(20));
                 }
                 Err(e) => {
+                    crate::signal::send_pgid_signal(pgid, libc::SIGKILL);
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!("wait failed: {e}"));
@@ -680,14 +872,12 @@ impl DeepProbeRunner {
             }
         };
 
-        let mut stdout_buf = String::new();
-        if let Some(mut out) = child.stdout.take() {
-            let _ = out.read_to_string(&mut stdout_buf);
-        }
-        let mut stderr_buf = String::new();
-        if let Some(mut err) = child.stderr.take() {
-            let _ = err.read_to_string(&mut stderr_buf);
-        }
+        let stdout_buf = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_buf = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
 
         if !status.success() {
             let msg = stderr_buf.trim();
@@ -721,17 +911,21 @@ fn emit_alarm(
     emit_stdout: bool,
     broken_pipe: &Arc<AtomicBool>,
 ) {
-    let _guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
-    dispatch_alarm(alarm, alarms_log);
-    if emit_stdout && let Ok(line) = serde_json::to_string(alarm) {
-        let stdout = io::stdout();
-        let mut handle = stdout.lock();
-        if let Err(e) = writeln!(handle, "{line}")
-            && e.kind() == io::ErrorKind::BrokenPipe
-        {
-            broken_pipe.store(true, Ordering::SeqCst);
+    {
+        let _guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
+        dispatch_alarm_log(alarm, alarms_log);
+        if emit_stdout && let Ok(line) = serde_json::to_string(alarm) {
+            let stdout = io::stdout();
+            let mut handle = stdout.lock();
+            if let Err(e) = writeln!(handle, "{line}")
+                && e.kind() == io::ErrorKind::BrokenPipe
+            {
+                broken_pipe.store(true, Ordering::SeqCst);
+            }
         }
     }
+    // Run external notify/exec commands outside out_lock with a bounded timeout.
+    dispatch_alarm_external(alarm, &mut run_dispatch_command);
 }
 
 pub fn dispatch_triggered_alarm(

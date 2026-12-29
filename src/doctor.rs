@@ -203,8 +203,15 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated string; `access(X_OK)` checks
+        // execute permission for the current real UID/GID without side effects.
+        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
     }
     #[cfg(not(unix))]
     {
@@ -289,8 +296,27 @@ fn check_yeetd(path_dirs: &[PathBuf], sockets: &[PathBuf]) -> DoctorCheck {
         return DoctorCheck::ok("yeetd", false, format!("{} executable", found.display()));
     }
     for sock in sockets {
-        if fs::symlink_metadata(sock).is_ok() {
-            return DoctorCheck::ok("yeetd", false, format!("socket {} present", sock.display()));
+        if let Ok(meta) = fs::metadata(sock) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if meta.file_type().is_socket() {
+                    return DoctorCheck::ok(
+                        "yeetd",
+                        false,
+                        format!("socket {} present", sock.display()),
+                    );
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = meta;
+                return DoctorCheck::ok(
+                    "yeetd",
+                    false,
+                    format!("socket {} present", sock.display()),
+                );
+            }
         }
     }
     DoctorCheck::problem(
@@ -348,6 +374,18 @@ fn check_state_dir(state_dir: Option<&Path>) -> DoctorCheck {
                 "Grant write permission to the state directory or pass --state-dir <PATH> under a writable directory.",
             ),
         };
+    }
+
+    // Detect dangling symlinks explicitly instead of walking up to a writable ancestor.
+    if let Ok(sym_meta) = fs::symlink_metadata(&target)
+        && sym_meta.file_type().is_symlink()
+    {
+        return DoctorCheck::problem(
+            "state_dir",
+            true,
+            format!("{} is a dangling symlink", target.display()),
+            "Fix or remove the dangling symlink, or pass --state-dir <PATH> under a writable directory.",
+        );
     }
 
     // Target does not exist yet: walk up to nearest existing ancestor without creating anything.

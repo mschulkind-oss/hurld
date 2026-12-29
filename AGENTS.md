@@ -4,10 +4,10 @@ Always-on eBPF host performance collector (`yeet` + C eBPF) paired with a single
 
 ## Architecture & Layout
 
-- `bpf/host_perf.bpf.c`, `bpf/deep_probe.bpf.c` — C eBPF programs compiled against host `/sys/kernel/btf/vmlinux` via `Makefile` (`make bpf`).
+- `bpf/host_perf.bpf.c`, `bpf/btrfs_perf.bpf.c`, `bpf/deep_probe.bpf.c` — C eBPF programs compiled against host `/sys/kernel/btf/vmlinux` via `Makefile` (`make bpf`).
 - `yeet/main.js`, `yeet/aggregator.js` — `yeetd` entrypoint and interval aggregator emitting `hurld/v1` NDJSON.
 - `yeet/deep_probe.js`, `yeet/deep_probe_lib.js` — Stage 2 cgroup-scoped `perf_event` stack sampler and symbol folder emitting `hurld-deep-probe/v1`.
-- `src/` — Rust crate (`hurld` binary) implementing `run`, `sink`, `watch`, and `summary` subcommands (`hurld-alarm/v1`).
+- `src/` — Rust crate (`hurld` binary) implementing `run`, `sink`, `watch`, `summary`, `disk`, `paths`, `doctor`, `explain`, and `docs` subcommands (`hurld-alarm/v1`).
 - `tests/` — Rust integration tests (`cargo test`) and JS unit tests (`tests/*.test.js` via `node --test`).
 - `hurld.service.in` — `systemd --user` unit template installed by `make install-user`.
 

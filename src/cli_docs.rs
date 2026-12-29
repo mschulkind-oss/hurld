@@ -136,12 +136,15 @@ fn collect_flags(sub: &Command) -> Vec<FlagDoc> {
                 .get_default_values()
                 .first()
                 .map(|s| s.to_string_lossy().into_owned());
-            let possible_values = arg
-                .get_possible_values()
-                .iter()
-                .filter(|pv| !pv.is_hide_set())
-                .map(|pv| pv.get_name().to_string())
-                .collect();
+            let possible_values = if takes_value {
+                arg.get_possible_values()
+                    .iter()
+                    .filter(|pv| !pv.is_hide_set())
+                    .map(|pv| pv.get_name().to_string())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             FlagDoc {
                 name: arg.get_id().as_str().to_string(),
                 long: arg.get_long().map(|s| format!("--{s}")),

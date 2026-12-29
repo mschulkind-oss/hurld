@@ -80,13 +80,16 @@ impl RotatingSink {
         if self.writer.is_none() {
             self.open()?;
         }
-        if self.size > 0 && self.size + data.len() as u64 > self.max_bytes {
+        if self.size > 0 && self.size.saturating_add(data.len() as u64) > self.max_bytes {
             self.rotate()?;
         }
         let writer = self.writer.as_mut().expect("writer opened");
-        writer.write_all(data)?;
-        writer.flush()?;
-        self.size += data.len() as u64;
+        if let Err(e) = writer.write_all(data).and_then(|()| writer.flush()) {
+            // Drop writer so partial buffered bytes are not re-emitted on the next write.
+            self.writer = None;
+            return Err(e);
+        }
+        self.size = self.size.saturating_add(data.len() as u64);
         Ok(())
     }
 

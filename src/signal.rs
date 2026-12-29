@@ -23,10 +23,13 @@ extern "C" fn handle_signal(sig: libc::c_int) {
     };
     let fd = SIGNAL_WRITE_FD.load(Ordering::Relaxed);
     if fd >= 0 {
-        // SAFETY: `write` on a non-blocking pipe fd with a 1-byte stack buffer is
-        // async-signal-safe. Errors such as EAGAIN are intentionally ignored.
+        // SAFETY: Save/restore errno around async-signal-safe `write` on a
+        // non-blocking pipe fd with a 1-byte stack buffer.
         unsafe {
+            let errno_ptr = libc::__errno_location();
+            let saved_errno = *errno_ptr;
             libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+            *errno_ptr = saved_errno;
         }
     }
 }
@@ -37,7 +40,7 @@ fn install_handler(sig: libc::c_int) -> io::Result<libc::sigaction> {
         let mut act: libc::sigaction = mem::zeroed();
         act.sa_sigaction = handle_signal as *const () as libc::sighandler_t;
         libc::sigemptyset(&raw mut act.sa_mask);
-        act.sa_flags = 0;
+        act.sa_flags = libc::SA_RESTART;
 
         let mut old: libc::sigaction = mem::zeroed();
         if libc::sigaction(sig, &raw const act, &raw mut old) != 0 {
@@ -72,7 +75,20 @@ impl SignalPipe {
         let read_fd = fds[0];
         let write_fd = fds[1];
 
-        SIGNAL_WRITE_FD.store(write_fd, Ordering::SeqCst);
+        if SIGNAL_WRITE_FD
+            .compare_exchange(-1, write_fd, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // SAFETY: `read_fd` and `write_fd` are valid open fds from `pipe2`.
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "SignalPipe is already active in this process",
+            ));
+        }
 
         let prev_term = match install_handler(libc::SIGTERM) {
             Ok(old) => old,
@@ -166,10 +182,12 @@ impl SignalPipe {
 
 impl Drop for SignalPipe {
     fn drop(&mut self) {
+        // Disarm the fd before restoring handlers and closing the pipe.
+        SIGNAL_WRITE_FD.store(-1, Ordering::SeqCst);
         restore_handler(libc::SIGHUP, &self.prev_hup);
         restore_handler(libc::SIGINT, &self.prev_int);
         restore_handler(libc::SIGTERM, &self.prev_term);
-        SIGNAL_WRITE_FD.store(-1, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
         // SAFETY: `read_fd` and `write_fd` are owned by `SignalPipe` and closed once on drop.
         unsafe {
             libc::close(self.read_fd);
@@ -207,7 +225,7 @@ pub fn poll_fds(fds: &[RawFd], timeout_ms: i32) -> io::Result<Vec<bool>> {
     }
     Ok(pollfds
         .iter()
-        .map(|p| (p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
+        .map(|p| (p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0)
         .collect())
 }
 

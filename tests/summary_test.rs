@@ -11,6 +11,7 @@ fn redacted_tillr_strips_container_names_and_non_tillr_comms() {
         schema: SCHEMA_PERF.to_string(),
         ts: "2026-12-10T04:20:00Z".to_string(),
         interval_ms: 10_000,
+        totals: None,
         hotspots: vec![
             Hotspot {
                 cgroup_id: "111".to_string(),
@@ -66,6 +67,7 @@ fn build_summary_report_populates_schema_and_rates() {
         schema: SCHEMA_PERF.to_string(),
         ts: "2026-12-10T04:20:00Z".to_string(),
         interval_ms: 10_000,
+        totals: None,
         hotspots: vec![Hotspot {
             cgroup_id: "111".to_string(),
             comm: "git".to_string(),
@@ -104,6 +106,7 @@ fn summary_aggregates_sorts_and_renders_cpu_and_ctx_switch_columns() {
         schema: SCHEMA_PERF.to_string(),
         ts: "2026-12-10T04:20:00Z".to_string(),
         interval_ms: 10_000,
+        totals: None,
         hotspots: vec![
             Hotspot {
                 cgroup_id: "111".to_string(),

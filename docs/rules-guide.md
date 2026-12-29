@@ -6,8 +6,8 @@
 
 Every rule in `rules.toml` evaluates one metric emitted by `yeet` over a sliding count of consecutive 10-second sampling windows (`consecutive`), with a per-`(rule_id, scope, comm)` cooldown (`cooldown_sec`, default `1800`s) to prevent alert floods:
 
-- **`scope = "per_comm"`** — evaluates each `(cgroup, comm)` pair independently.
-- **`scope = "comm_group"`** — aggregates the metric across all processes whose `comm` matches `comms = [...]`. By default, `scope` in emitted `hurld-alarm/v1` events is `"group"`; set `group_scope = "..."` to name the group explicitly.
+- **`scope = "per_comm"`** — evaluates each `(cgroup, comm)` pair independently. Optionally narrow with `comms = [...]` (allowlist) and/or `exclude_comms = [...]` (denylist; exact or prefix match).
+- **`scope = "comm_group"`** — aggregates the metric across all processes whose `comm` matches `comms = [...]` and does not match `exclude_comms = [...]`. By default, `scope` in emitted `hurld-alarm/v1` events is `"group"`; set `group_scope = "..."` to name the group explicitly.
 - **`deep_probe = true`** — optional Stage 2 on-alarm `perf_event` stack sampling (see [README.md](../README.md#on-alarm-deep-probe)).
 - **`[[routes]]`** — evaluated top-to-bottom; the **first** route whose `comm_prefixes` and/or `cgroup_prefixes` match wins. Setting `redact_cgroups = true` replaces raw cgroup names with opaque `ws-1`, `ws-2`, … buckets before logging or dispatching.
 
@@ -115,7 +115,23 @@ actions = ["log", "exec"]
 exec_command = ["/usr/local/bin/page-oncall"]
 ```
 
-### 4. Stage 2 on-alarm deep probes (`deep_probe = true`)
+### 4. Exempting high-latency NFS or backup writers (`exclude_comms`)
+
+On hosts writing to spinning NAS/NFS4 mounts, legitimate synchronous writes or `unlink`s from backup or metrics services can trigger `dstate-long-stall` without indicating a local NVMe hang. Use `exclude_comms` to keep tight local-disk thresholds while exempting specific `comm` prefixes:
+
+```toml
+[[rules]]
+id = "dstate-long-stall"
+description = "Single uninterruptible D-state stall >= 500ms"
+metric = "max_stall_ms"
+scope = "per_comm"
+exclude_comms = ["victoria-metric", "loki", "rsync"]
+threshold = 500.0
+consecutive = 1
+severity = "blocker"
+```
+
+### 5. Stage 2 on-alarm deep probes (`deep_probe = true`)
 
 Any rule can set `deep_probe = true` (and optionally `deep_probe_duration_ms`) so `hurld run` or `hurld watch --follow` captures a single bounded `perf_event` stack sample when the alarm fires. Prefer enabling `deep_probe = true` on **sustained** or **high-severity** rules (`consecutive >= 2` or `severity = "blocker"`) so single-flight sampling focuses on real incidents.
 

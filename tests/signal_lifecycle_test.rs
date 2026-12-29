@@ -264,7 +264,7 @@ fn watch_follow_exits_cleanly_on_sigterm_while_waiting_and_tailing() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    thread::sleep(Duration::from_millis(150));
+    wait_for_sigterm_handler(tailing_child.id(), Duration::from_secs(2));
     send_signal(tailing_child.id(), "-INT");
     assert_eq!(
         wait_exit(&mut tailing_child, Duration::from_secs(2)).code(),

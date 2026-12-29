@@ -73,8 +73,21 @@ impl DecisionEnvelope {
     }
 }
 
+fn quote_shell_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '$' | '`' | ';'))
+    {
+        format!("'{}'", arg.replace('\'', "'\"'\"'"))
+    } else {
+        arg.to_string()
+    }
+}
+
 fn format_next_cmd(command: &[String]) -> String {
-    format!("hurld {}", command.join(" "))
+    let quoted: Vec<String> = command.iter().map(|a| quote_shell_arg(a)).collect();
+    format!("hurld {}", quoted.join(" "))
 }
 
 fn parse_flag_value(args: &[String], flag: &str) -> Result<Option<PathBuf>, String> {
@@ -82,12 +95,27 @@ fn parse_flag_value(args: &[String], flag: &str) -> Result<Option<PathBuf>, Stri
     let mut iter = args.iter();
     let mut found: Option<PathBuf> = None;
     while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
         if arg == flag {
+            if found.is_some() {
+                return Err(format!("duplicate flag {flag}"));
+            }
             let val = iter
                 .next()
                 .ok_or_else(|| format!("missing value for {flag}"))?;
+            if val.starts_with('-') {
+                return Err(format!("missing value for {flag} (got flag '{val}')"));
+            }
             found = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix(&prefix) {
+            if found.is_some() {
+                return Err(format!("duplicate flag {flag}"));
+            }
+            if val.is_empty() {
+                return Err(format!("empty value for {flag}"));
+            }
             found = Some(PathBuf::from(val));
         }
     }

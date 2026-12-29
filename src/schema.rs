@@ -56,6 +56,8 @@ pub struct PerfRecord {
     pub ts: String,
     #[serde(default = "default_interval_ms")]
     pub interval_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<serde_json::Value>,
     #[serde(default)]
     pub hotspots: Vec<Hotspot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -96,6 +98,7 @@ pub struct Hotspot {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RulesConfig {
     #[serde(default)]
     pub defaults: DefaultsConfig,
@@ -106,6 +109,7 @@ pub struct RulesConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DefaultsConfig {
     #[serde(default = "default_cooldown_sec")]
     pub cooldown_sec: f64,
@@ -165,6 +169,7 @@ fn default_deep_probe_timeout_ms() -> u64 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuleConfig {
     pub id: String,
     #[serde(default)]
@@ -182,6 +187,8 @@ pub struct RuleConfig {
     pub cooldown_sec: Option<f64>,
     #[serde(default)]
     pub comms: Vec<String>,
+    #[serde(default)]
+    pub exclude_comms: Vec<String>,
     pub route_owner: Option<String>,
     #[serde(default)]
     pub deep_probe: bool,
@@ -208,6 +215,7 @@ fn default_severity() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteConfig {
     pub name: String,
     #[serde(default)]

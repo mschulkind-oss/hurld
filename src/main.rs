@@ -415,7 +415,27 @@ fn cmd_doctor(
 }
 
 fn cmd_explain(as_json: bool, command: Vec<String>) -> Result<ExitCode, (u8, String)> {
-    let envelope = evaluate_explain(&command);
+    let envelope = if command.len() == 1 && command[0] == "explain" {
+        evaluate_explain(&command)
+    } else {
+        let argv = std::iter::once("hurld".to_string()).chain(command.iter().cloned());
+        match Cli::command().try_get_matches_from(argv) {
+            Ok(_) => evaluate_explain(&command),
+            Err(e) => {
+                let msg = e
+                    .to_string()
+                    .lines()
+                    .next()
+                    .unwrap_or("invalid command syntax")
+                    .trim_start_matches("error: ")
+                    .to_string();
+                hurld::explain::DecisionEnvelope::blocked_agent(
+                    msg,
+                    vec!["hurld docs --output json".to_string()],
+                )
+            }
+        }
+    };
     let out = if as_json {
         serde_json::to_string(&envelope)
             .map_err(|e| (1, format!("failed to serialize decision envelope: {e}")))?
@@ -750,6 +770,54 @@ fn reap_child_with_grace(
     }
 }
 
+struct ChildGroupGuard {
+    child: std::process::Child,
+    pgid: i32,
+    reaped: bool,
+}
+
+impl ChildGroupGuard {
+    fn new(child: std::process::Child) -> Self {
+        let pgid = child.id() as i32;
+        Self {
+            child,
+            pgid,
+            reaped: false,
+        }
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    fn reap_with_grace(&mut self, deadline: Option<Instant>, escalated_sigkill: &mut bool) {
+        reap_child_with_grace(&mut self.child, self.pgid, deadline, escalated_sigkill);
+        self.reaped = true;
+    }
+
+    fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            send_pgid_signal(self.pgid, libc::SIGTERM);
+            let mut escalated = false;
+            reap_child_with_grace(
+                &mut self.child,
+                self.pgid,
+                Some(Instant::now() + Duration::from_millis(250)),
+                &mut escalated,
+            );
+            self.reaped = true;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_run(
     yeet_bin: PathBuf,
@@ -781,7 +849,7 @@ fn cmd_run(
     let mut sink = RotatingSink::new(&output_path, max_bytes)
         .map_err(|e| format!("failed to open sink {}: {e}", output_path.display()))?;
 
-    let mut child = Command::new(&yeet_bin)
+    let child = Command::new(&yeet_bin)
         .args(["run", "-T"])
         .arg(&script_path)
         .args([
@@ -794,11 +862,11 @@ fn cmd_run(
         .process_group(0)
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", yeet_bin.display()))?;
-    let child_pgid = child.id() as i32;
+    let mut child = ChildGroupGuard::new(child);
+    let child_pgid = child.pgid;
 
     let mut stdout = child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| "failed to capture yeet stdout".to_string())?;
     let stdout_fd = stdout.as_raw_fd();
     set_nonblocking(stdout_fd)
@@ -819,9 +887,7 @@ fn cmd_run(
     while !eof_reached {
         if broken_pipe.load(Ordering::SeqCst) {
             send_pgid_signal(child_pgid, libc::SIGTERM);
-            reap_child_with_grace(
-                &mut child,
-                child_pgid,
+            child.reap_with_grace(
                 Some(Instant::now() + Duration::from_millis(DEFAULT_SHUTDOWN_GRACE_MS)),
                 &mut escalated_sigkill,
             );
@@ -972,12 +1038,7 @@ fn cmd_run(
     }
 
     if shutdown_requested {
-        reap_child_with_grace(
-            &mut child,
-            child_pgid,
-            shutdown_deadline,
-            &mut escalated_sigkill,
-        );
+        child.reap_with_grace(shutdown_deadline, &mut escalated_sigkill);
         return Ok(());
     }
 

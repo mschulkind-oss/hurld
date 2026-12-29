@@ -91,8 +91,9 @@ fn watch_oneshot_exits_cleanly_on_broken_pipe() {
     let rules_path = write_test_rules(td.path());
     let metrics_path = td.path().join("metrics.ndjson");
     let ts = Utc::now().to_rfc3339();
+    // Emit well over 64 KiB of alarms so stdout pipe fills and exercises real EPIPE handling.
     let mut lines = String::new();
-    for _ in 0..5 {
+    for _ in 0..400 {
         lines.push_str(&sample_metric_line(&ts));
         lines.push('\n');
     }
@@ -175,9 +176,8 @@ fn run_exits_cleanly_on_broken_pipe() {
     let ts = Utc::now().to_rfc3339();
     let line = sample_metric_line(&ts);
     let mock_yeet = td.path().join("mock_yeet.sh");
-    let script = format!(
-        "#!/bin/sh\nfor i in 1 2 3 4 5; do\n  printf '%s\\n' '{line}'\n  sleep 0.05\ndone\n"
-    );
+    let script =
+        format!("#!/bin/sh\nwhile true; do\n  printf '%s\\n' '{line}'\n  sleep 0.02\ndone\n");
     fs::write(&mock_yeet, script).unwrap();
     let mut perms = fs::metadata(&mock_yeet).unwrap().permissions();
     perms.set_mode(0o755);

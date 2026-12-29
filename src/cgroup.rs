@@ -223,17 +223,43 @@ pub fn default_deep_probe_script() -> PathBuf {
 /// Map cgroup v2 inode ID (string) -> readable container name or "host".
 pub fn build_cgroup_map() -> HashMap<String, String> {
     let mut cid_to_name: Vec<(String, String)> = Vec::new();
-    if let Ok(out) = Command::new("podman")
+    if let Ok(mut child) = Command::new("podman")
         .args(["ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}"])
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
-        && out.status.success()
+        .spawn()
     {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines() {
-            let mut parts = line.split_whitespace();
-            if let (Some(cid), Some(name)) = (parts.next(), parts.next()) {
-                cid_to_name.push((cid.to_string(), name.to_string()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        if status.is_some_and(|s| s.success())
+            && let Some(mut stdout_pipe) = child.stdout.take()
+        {
+            use std::io::Read;
+            let mut raw = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut raw);
+            let stdout = String::from_utf8_lossy(&raw);
+            for line in stdout.lines() {
+                let mut parts = line.split_whitespace();
+                if let (Some(cid), Some(name)) = (parts.next(), parts.next()) {
+                    cid_to_name.push((cid.to_string(), name.to_string()));
+                }
             }
         }
     }
@@ -260,8 +286,8 @@ fn walk_cgroup_dir(
     let dir_str = dir.to_string_lossy();
     let mut label = "host".to_string();
     for (cid, name) in cid_to_name {
-        let short = &cid[..cid.len().min(12)];
-        if dir_str.contains(cid.as_str()) || dir_str.contains(short) {
+        let short: String = cid.chars().take(12).collect();
+        if dir_str.contains(cid.as_str()) || dir_str.contains(&short) {
             label = name.clone();
             break;
         }

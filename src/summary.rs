@@ -47,15 +47,21 @@ pub fn parse_iso(ts: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-pub fn load_records(path: &Path, window_min: f64, now: Option<DateTime<Utc>>) -> Vec<PerfRecord> {
+fn read_records_from_file(path: &Path, cutoff: DateTime<Utc>, out: &mut Vec<PerfRecord>) {
     let Ok(file) = File::open(path) else {
-        return Vec::new();
+        return;
     };
-    let now_dt = now.unwrap_or_else(Utc::now);
-    let cutoff = now_dt - Duration::milliseconds((window_min * 60_000.0) as i64);
-    let mut records = Vec::new();
-
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
@@ -70,9 +76,33 @@ pub fn load_records(path: &Path, window_min: f64, now: Option<DateTime<Utc>>) ->
             continue;
         };
         if ts >= cutoff {
-            records.push(rec);
+            out.push(rec);
         }
     }
+}
+
+pub fn load_records(path: &Path, window_min: f64, now: Option<DateTime<Utc>>) -> Vec<PerfRecord> {
+    let now_dt = now.unwrap_or_else(Utc::now);
+    let safe_min = if window_min.is_finite() && window_min >= 0.0 {
+        window_min
+    } else if window_min.is_sign_positive() {
+        1_000_000_000.0
+    } else {
+        0.0
+    };
+    let ms = (safe_min * 60_000.0).clamp(0.0, (i64::MAX / 4) as f64) as i64;
+    let cutoff = now_dt
+        .checked_sub_signed(Duration::milliseconds(ms))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    let mut records = Vec::new();
+
+    if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+        let backup = path.with_file_name(format!("{file_name}.1"));
+        if backup.exists() {
+            read_records_from_file(&backup, cutoff, &mut records);
+        }
+    }
+    read_records_from_file(path, cutoff, &mut records);
     records
 }
 
@@ -166,13 +196,13 @@ pub fn build_summary_report(
             };
 
             let slot = agg.entry((lbl, h.comm.clone())).or_default();
-            slot.unlink += h.unlink;
-            slot.rename += h.rename;
-            slot.exec += h.exec;
-            slot.btrfs_wlock += h.btrfs_wlock;
-            slot.cpu_us += h.cpu_us;
-            slot.ctx_switch += h.ctx_switch;
-            slot.stalls_50ms += h.stalls_50ms;
+            slot.unlink = slot.unlink.saturating_add(h.unlink);
+            slot.rename = slot.rename.saturating_add(h.rename);
+            slot.exec = slot.exec.saturating_add(h.exec);
+            slot.btrfs_wlock = slot.btrfs_wlock.saturating_add(h.btrfs_wlock);
+            slot.cpu_us = slot.cpu_us.saturating_add(h.cpu_us);
+            slot.ctx_switch = slot.ctx_switch.saturating_add(h.ctx_switch);
+            slot.stalls_50ms = slot.stalls_50ms.saturating_add(h.stalls_50ms);
             if h.max_stall_ms > slot.max_stall_ms {
                 slot.max_stall_ms = h.max_stall_ms;
             }
@@ -182,13 +212,14 @@ pub fn build_summary_report(
     let mut raw_rows: Vec<((String, String), AggRow)> = agg.into_iter().collect();
     raw_rows.sort_by(|a, b| {
         let score = |v: &AggRow| -> u64 {
-            v.stalls_50ms * 5000
-                + v.btrfs_wlock * 2
-                + v.unlink
-                + v.rename * 5
-                + v.exec * 20
-                + v.cpu_us / 1000
-                + v.ctx_switch / 10
+            v.stalls_50ms
+                .saturating_mul(5000)
+                .saturating_add(v.btrfs_wlock.saturating_mul(2))
+                .saturating_add(v.unlink)
+                .saturating_add(v.rename.saturating_mul(5))
+                .saturating_add(v.exec.saturating_mul(20))
+                .saturating_add(v.cpu_us / 1000)
+                .saturating_add(v.ctx_switch / 10)
         };
         score(&b.1).cmp(&score(&a.1)).then_with(|| a.0.cmp(&b.0))
     });

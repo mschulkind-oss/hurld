@@ -2,7 +2,10 @@
 
 Living roadmap for `hurld` (eBPF host flight recorder via `yeet` + Rust watchdog & CLI).
 
-## M1 — Flight-Recorder Stage 2 On-Alarm Deep Probe & `hurld run` E2E Tests
+> [!NOTE]
+> Milestones M1–M4 below plus `hurld disk`, `hurld paths`, `exclude_comms`, and the pre-tag release gate have shipped in `src/`, `yeet/`, `bpf/`, and `tools/release-gate/`.
+
+## M1 — Flight-Recorder Stage 2 On-Alarm Deep Probe & `hurld run` E2E Tests (shipped)
 
 - **Two-tier flight recorder:** Always-on Stage 1 (`yeet` + `host_perf.bpf.o` → size-bounded rotating `metrics.ndjson`) records low-overhead host counters and `D`-state stalls, while Stage 2 (`yeet/deep_probe.js`) captures a bounded 5s cgroup-scoped `perf_event` CPU stack trace only when an alarm rule with `deep_probe = true` fires.
 - [Attach Stage 2 deep-probe hotspots to live alarms and add runner E2E tests](design/on-alarm-deep-probe.md) — wires `yeet/deep_probe.js` into `hurld run` and `hurld watch --follow` when a rule sets `deep_probe = true`, attaches `hurld-deep-probe/v1` hotspots to `hurld-alarm/v1`, and adds end-to-end Rust integration tests for `hurld run` (with a mock collector script) and `hurld watch --follow` across log rotation.

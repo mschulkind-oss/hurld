@@ -18,6 +18,7 @@ fn make_record(ts: &str, hotspots: Vec<Hotspot>) -> PerfRecord {
         schema: SCHEMA_PERF.to_string(),
         ts: ts.to_string(),
         interval_ms: 10_000,
+        totals: None,
         hotspots,
         disks: Vec::new(),
     }
@@ -28,6 +29,7 @@ fn make_disk_record(ts: &str, disks: Vec<DiskSample>) -> PerfRecord {
         schema: SCHEMA_PERF.to_string(),
         ts: ts.to_string(),
         interval_ms: 10_000,
+        totals: None,
         hotspots: Vec::new(),
         disks,
     }
@@ -71,6 +73,7 @@ fn test_cfg() -> RulesConfig {
                 severity: "major".to_string(),
                 cooldown_sec: None,
                 comms: Vec::new(),
+                exclude_comms: Vec::new(),
                 route_owner: None,
                 deep_probe: false,
                 deep_probe_duration_ms: None,
@@ -89,6 +92,7 @@ fn test_cfg() -> RulesConfig {
                 severity: "major".to_string(),
                 cooldown_sec: None,
                 comms: vec!["git".to_string(), "worker".to_string()],
+                exclude_comms: Vec::new(),
                 route_owner: Some("containers".to_string()),
                 deep_probe: false,
                 deep_probe_duration_ms: None,
@@ -802,10 +806,14 @@ actions = ["log"]
 #[test]
 fn disk_growth_gib_per_min_sliding_window_and_edge_cases() {
     let td = TempDir::new().unwrap();
+    // Disable cooldown so every edge case below is actually evaluated, not masked by cooldown.
     let cfg_path = td.path().join("rules.toml");
     fs::write(
         &cfg_path,
         r#"
+[defaults]
+cooldown_sec = 0.0
+
 [[rules]]
 id = "disk-surge"
 metric = "disk_growth_gib_per_min"
@@ -917,9 +925,13 @@ growth_window_sec = 60.0
     }
 
     // Reload removing "/var" from defaults.mountpoints
+    assert_eq!(eng.disk_history_len("/"), 60);
+    assert_eq!(eng.disk_history_len("/var"), 60);
     let mut new_cfg = cfg;
     new_cfg.defaults.mountpoints = vec!["/".to_string()];
     eng.reload_config(new_cfg);
+    assert_eq!(eng.disk_history_len("/"), 60);
+    assert_eq!(eng.disk_history_len("/var"), 0);
 
     // "/var" history was pruned, so a single sample at +10s for "/var" has dt=0 -> no alarm
     let alarms = eng.process_record(&make_disk_record(
@@ -927,6 +939,128 @@ growth_window_sec = 60.0
         vec![make_disk_sample("/var", 200.0, 50.0)],
     ));
     assert!(alarms.is_empty());
+}
+
+#[test]
+fn exclude_comms_exempts_nfs_writers_and_comm_group() {
+    let td = TempDir::new().unwrap();
+    let cfg_path = td.path().join("rules.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[defaults]
+cooldown_sec = 0.0
+
+[[rules]]
+id = "dstate-long-stall"
+metric = "max_stall_ms"
+scope = "per_comm"
+exclude_comms = ["victoria-metric", "loki", "rsync"]
+threshold = 500.0
+consecutive = 1
+severity = "blocker"
+
+[[rules]]
+id = "group-wlock"
+metric = "btrfs_wlock_per_s"
+scope = "comm_group"
+comms = ["git", "go"]
+exclude_comms = ["go"]
+threshold = 1.0
+consecutive = 1
+severity = "major"
+"#,
+    )
+    .unwrap();
+    let cfg = load_rules(&cfg_path).unwrap();
+    let mut eng = WatchdogEngine::new(cfg, HashMap::new());
+
+    let rec = hurld::schema::PerfRecord {
+        schema: hurld::schema::SCHEMA_PERF.to_string(),
+        ts: "2026-12-29T21:00:00Z".to_string(),
+        interval_ms: 10_000,
+        totals: None,
+        disks: Vec::new(),
+        hotspots: vec![
+            hurld::schema::Hotspot {
+                cgroup_id: "1".to_string(),
+                comm: "victoria-metric".to_string(),
+                max_stall_ms: 2100,
+                ..Default::default()
+            },
+            hurld::schema::Hotspot {
+                cgroup_id: "2".to_string(),
+                comm: "rsync".to_string(),
+                max_stall_ms: 900,
+                ..Default::default()
+            },
+            hurld::schema::Hotspot {
+                cgroup_id: "3".to_string(),
+                comm: "postgres".to_string(),
+                max_stall_ms: 750,
+                ..Default::default()
+            },
+            hurld::schema::Hotspot {
+                cgroup_id: "4".to_string(),
+                comm: "go".to_string(),
+                btrfs_wlock: 500,
+                ..Default::default()
+            },
+        ],
+    };
+
+    let alarms = eng.process_record(&rec);
+    assert_eq!(alarms.len(), 1);
+    assert_eq!(alarms[0].rule_id, "dstate-long-stall");
+    assert_eq!(alarms[0].comm, "postgres");
+}
+
+#[test]
+fn per_comm_dedups_multiple_cgroups_mapped_to_same_scope() {
+    let td = TempDir::new().unwrap();
+    let cfg_path = td.path().join("rules.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[defaults]
+cooldown_sec = 0.0
+
+[[rules]]
+id = "exec-storm"
+metric = "exec_per_s"
+scope = "per_comm"
+threshold = 10.0
+consecutive = 3
+severity = "major"
+"#,
+    )
+    .unwrap();
+    let cfg = load_rules(&cfg_path).unwrap();
+    let mut cg_map = HashMap::new();
+    cg_map.insert("1".to_string(), "host".to_string());
+    cg_map.insert("2".to_string(), "host".to_string());
+    cg_map.insert("3".to_string(), "host".to_string());
+    let mut eng = WatchdogEngine::new(cfg, cg_map);
+
+    let rec = hurld::schema::PerfRecord {
+        schema: hurld::schema::SCHEMA_PERF.to_string(),
+        ts: "2026-12-29T21:00:00Z".to_string(),
+        interval_ms: 10_000,
+        totals: None,
+        disks: Vec::new(),
+        hotspots: vec!["1", "2", "3"]
+            .into_iter()
+            .map(|id| hurld::schema::Hotspot {
+                cgroup_id: id.to_string(),
+                comm: "sh".to_string(),
+                exec: 200,
+                ..Default::default()
+            })
+            .collect(),
+    };
+
+    // Single tick with 3 host cgroups must increment streak only once, not 3 times.
+    assert!(eng.process_record(&rec).is_empty());
 }
 
 #[test]
