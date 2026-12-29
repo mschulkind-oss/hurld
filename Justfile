@@ -34,6 +34,8 @@ build:
     make bpf
     cargo build --release
 
+alias deploy := install
+
 install:
     make install-user
 
