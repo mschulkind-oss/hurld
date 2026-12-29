@@ -109,3 +109,12 @@ test("drainMapIntoAgg drains multiple batches until empty and respects maxBatche
   assert.deepEqual(capped, { batches: 3, items: 3 });
   assert.equal(agg2.flush("2026-12-29T20:12:35Z", 10000, 10).totals.unlink, 3);
 });
+
+test("hotspotScore ranks a long D-state stall above high VFS noise", () => {
+  const agg = new PerfAggregator();
+  agg.addCounter(1n, 1, "noisy-rm", 10_000); // score 10_000
+  agg.addStall(2n, "stalled", 2_000);        // score 5_000 + 20_000 = 25_000
+
+  const rec = agg.flush("2026-12-29T21:00:00Z", 10000, 10);
+  assert.equal(rec.hotspots[0].comm, "stalled");
+});

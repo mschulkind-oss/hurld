@@ -44,8 +44,11 @@ int kp_btrfs_tree_lock_nested(struct pt_regs *ctx)
 	u64 *val = bpf_map_lookup_elem(&perf_counts, &key);
 	if (val) {
 		__sync_fetch_and_add(val, one);
-	} else {
-		bpf_map_update_elem(&perf_counts, &key, &one, BPF_NOEXIST);
+	} else if (bpf_map_update_elem(&perf_counts, &key, &one, BPF_NOEXIST) != 0) {
+		val = bpf_map_lookup_elem(&perf_counts, &key);
+		if (val) {
+			__sync_fetch_and_add(val, one);
+		}
 	}
 	return 0;
 }

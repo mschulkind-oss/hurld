@@ -7,6 +7,7 @@
 
 import { BpfObject, DataSec, RingBuf } from "yeet:bpf";
 import { Inspector } from "yeet:sym";
+import { normalizeCgroupId } from "./aggregator.js";
 import {
   DeepProbeAggregator,
   normalizeSymbol,
@@ -92,17 +93,22 @@ async function main() {
     control = await obj.start();
 
     if (opts.cgroupId) {
-      new DataSec(control, BSS_SECTION_NAME).patch({
+      await new DataSec(control, BSS_SECTION_NAME).patch({
         target_cgroup_id: BigInt(opts.cgroupId),
       });
     }
 
+    const expectedCgroupId = opts.cgroupId ? String(opts.cgroupId) : null;
     const rb = new RingBuf(control, "samples");
     sub = await rb.subscribe(
       (wrapper) => {
         try {
           const ev = wrapper?.deep_sample ?? wrapper?.value ?? wrapper;
-          if (ev) agg.addSample(ev);
+          if (!ev) return;
+          if (expectedCgroupId && normalizeCgroupId(ev.cgroup_id) !== expectedCgroupId) {
+            return;
+          }
+          agg.addSample(ev);
         } catch (err) {
           console.error(
             `[yeet-deep-probe] sample decode error: ${err?.message || err}`,
@@ -155,5 +161,8 @@ async function main() {
 
 main().catch((err) => {
   console.error(`[yeet-deep-probe] fatal: ${err?.message || err}`);
-  yeet.exit();
+  if (typeof process !== "undefined") {
+    process.exitCode = 1;
+  }
+  yeet.exit(1);
 });

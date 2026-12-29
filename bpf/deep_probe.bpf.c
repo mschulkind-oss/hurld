@@ -54,6 +54,7 @@ int on_sample(struct bpf_perf_event_data *ctx)
 	if (!e) {
 		return 0;
 	}
+	__builtin_memset(e, 0, sizeof(*e));
 
 	e->pc = PT_REGS_IP((struct pt_regs *)&ctx->regs);
 

@@ -1,11 +1,12 @@
 [Unit]
 Description=hurld always-on eBPF host performance telemetry and alarm watchdog
-After=yeetd.service
+# Note: systemd --user cannot order against system unit yeetd.service; rely on Restart=on-failure.
 
 [Service]
 Type=simple
-ExecStart=@BIN_DIR@/hurld run --yeet-bin "@YEET_BIN@" --script "@INSTALL_DIR@/yeet/main.js" --interval-ms 10000 --top 25 --output "@STATE_DIR@/metrics.ndjson" --rules "@INSTALL_DIR@/rules.toml"
+ExecStart=@BIN_DIR@/hurld run --yeet-bin "@YEET_BIN@" --script "@INSTALL_DIR@/yeet/main.js" --deep-probe-script "@INSTALL_DIR@/yeet/deep_probe.js" --interval-ms 10000 --top 25 --output "@STATE_DIR@/metrics.ndjson" --rules "@INSTALL_DIR@/rules.toml"
 ExecReload=/bin/kill -HUP $MAINPID
+KillMode=mixed
 StandardOutput=journal
 StandardError=journal
 Restart=on-failure

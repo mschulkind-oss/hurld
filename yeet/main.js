@@ -4,6 +4,16 @@
 import { BpfObject, HashMap, RingBuf } from "yeet:bpf";
 import { PerfAggregator, drainMapIntoAgg } from "./aggregator.js";
 
+const MAX_CONSECUTIVE_FLUSH_ERRORS = 3;
+
+function fatalExit(err) {
+  console.error(`[hurld] fatal: ${err?.message || err}`);
+  if (typeof process !== "undefined") {
+    process.exitCode = 1;
+  }
+  yeet.exit(1);
+}
+
 function parseArgs(args = {}) {
   let intervalMs = 10_000;
   let topN = 25;
@@ -82,20 +92,37 @@ async function main() {
   );
 
   let flushing = false;
+  let lastFlushMs = Date.now();
+  let consecutiveErrors = 0;
   setInterval(async () => {
     if (flushing) return;
     flushing = true;
     try {
       await drainMapIntoAgg(perfCounts, agg);
       if (btrfsCounts) {
-        await drainMapIntoAgg(btrfsCounts, agg);
+        try {
+          await drainMapIntoAgg(btrfsCounts, agg);
+        } catch (btrfsErr) {
+          console.error(
+            `[hurld] optional btrfs_perf drain failed, disabling: ${btrfsErr?.message || btrfsErr}`,
+          );
+          btrfsCounts = null;
+        }
       }
-      const record = agg.flush(new Date().toISOString(), intervalMs, topN);
+      const nowMs = Date.now();
+      const elapsedMs = Math.max(100, nowMs - lastFlushMs);
+      lastFlushMs = nowMs;
+      const record = agg.flush(new Date(nowMs).toISOString(), elapsedMs, topN);
       console.log(JSON.stringify(record));
+      consecutiveErrors = 0;
     } catch (err) {
-      console.error(`[hurld] flush error: ${err?.message || err}`);
+      consecutiveErrors += 1;
+      console.error(`[hurld] flush error (${consecutiveErrors}/${MAX_CONSECUTIVE_FLUSH_ERRORS}): ${err?.message || err}`);
       if (agg.rows.size > 0) {
         agg.reset();
+      }
+      if (consecutiveErrors >= MAX_CONSECUTIVE_FLUSH_ERRORS) {
+        fatalExit(err);
       }
     } finally {
       flushing = false;
@@ -103,7 +130,4 @@ async function main() {
   }, intervalMs);
 }
 
-main().catch((err) => {
-  console.error(`[hurld] fatal: ${err?.message || err}`);
-  yeet.exit();
-});
+main().catch(fatalExit);

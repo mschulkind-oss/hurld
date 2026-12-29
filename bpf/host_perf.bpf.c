@@ -73,7 +73,7 @@ struct dstate_val {
 };
 
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 32768);
 	__type(key, u32);
 	__type(value, struct dstate_val);
@@ -95,8 +95,11 @@ static __always_inline void bump_counter_comm(
 	u64 *val = bpf_map_lookup_elem(&perf_counts, &key);
 	if (val) {
 		__sync_fetch_and_add(val, delta);
-	} else {
-		bpf_map_update_elem(&perf_counts, &key, &delta, BPF_NOEXIST);
+	} else if (bpf_map_update_elem(&perf_counts, &key, &delta, BPF_NOEXIST) != 0) {
+		val = bpf_map_lookup_elem(&perf_counts, &key);
+		if (val) {
+			__sync_fetch_and_add(val, delta);
+		}
 	}
 }
 
@@ -192,9 +195,10 @@ int tp_sched_switch(struct trace_event_raw_sched_switch *ctx)
 			if (delta_ns >= STALL_THRESHOLD_NS) {
 				struct perf_stall_event *ev = bpf_ringbuf_reserve(&stall_rb, sizeof(*ev), 0);
 				if (ev) {
+					u64 dur_ms = delta_ns / 1000000ULL;
 					ev->cgroup_id = cg_id;
 					ev->pid = next_pid;
-					ev->duration_ms = (u32)(delta_ns / 1000000ULL);
+					ev->duration_ms = dur_ms > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (u32)dur_ms;
 					bpf_probe_read_kernel(ev->comm, TASK_COMM_LEN, ctx->next_comm);
 					bpf_ringbuf_submit(ev, 0);
 				}

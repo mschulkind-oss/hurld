@@ -55,6 +55,7 @@ function emptyRow(cgroupId, comm) {
 function hotspotScore(r) {
   return (
     r.stalls_50ms * 5000 +
+    r.max_stall_ms * 10 +
     r.btrfs_wlock * 2 +
     r.unlink +
     r.rename * 5 +
